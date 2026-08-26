@@ -1,0 +1,73 @@
+name: Refresh data every 15 minutes
+
+on:
+  schedule:
+    # Every 15 minutes, 24/7
+    - cron: '*/15 * * * *'
+  
+  # Also allow manual trigger
+  workflow_dispatch:
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      
+      - name: Fetch and dedupe news articles
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -m psxwatch.ingest
+        continue-on-error: true
+        # Don't fail the job if news fetch fails; some URLs will be broken
+      
+      - name: Extract driver observations from articles
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -m psxwatch.bridge
+        continue-on-error: true
+        # Don't fail if no quantified data found
+      
+      - name: Check if database changed
+        id: check_changes
+        run: |
+          if git diff-index --quiet HEAD -- psxwatch.db; then
+            echo "changed=false" >> $GITHUB_OUTPUT
+          else
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Commit and push updated database
+        if: steps.check_changes.outputs.changed == 'true'
+        run: |
+          git config user.name "psxwatch-bot"
+          git config user.email "psxwatch@example.com"
+          git add psxwatch.db
+          git commit -m "data: refresh drivers and articles ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+          git push
+        continue-on-error: true
+        # Don't fail if nothing to commit
+      
+      - name: Log run status
+        run: |
+          echo "✅ Run completed at $(date -u)"
+          echo "Database changed: ${{ steps.check_changes.outputs.changed }}"
+          sqlite3 psxwatch.db "SELECT COUNT(*) FROM articles;" | xargs echo "Articles:"
+          sqlite3 psxwatch.db "SELECT COUNT(*) FROM drivers;" | xargs echo "Driver observations:"
