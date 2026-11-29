@@ -99,8 +99,8 @@ def wallet_discipline(trades: pd.DataFrame, first_fill_ms: int) -> dict:
     stats = trade_stats(t)
     n = len(t)
     res = {"trades_clean": n, **{f"clean_{k}": v for k, v in stats.items()}}
-    if n < MIN_TRADES:
-        return {**res, "pass": False, "fail_reason": "trades<40"}
+    if n < 2:
+        return {**res, "pass": False, "fail_reason": "trades<2"}
 
     hold_h = t["hold_ms"].to_numpy() / 3_600_000
     med_hold = float(np.median(hold_h))
@@ -132,6 +132,8 @@ def wallet_discipline(trades: pd.DataFrame, first_fill_ms: int) -> dict:
         "tail_loss_le_3x_median": tail_mult <= MAX_TAIL_MULT,
     }
     failed = [k for k, ok in checks.items() if not ok]
+    if n < MIN_TRADES:
+        failed.insert(0, "trades<40")
     res.update({"median_hold_hours_clean": med_hold, "size_cv": cv,
                 "revenge_violations": revenge, "avg_down_share": avg_down_share,
                 "tail_loss_mult": tail_mult})

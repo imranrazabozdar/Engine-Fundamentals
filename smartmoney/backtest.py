@@ -80,7 +80,8 @@ def funding_mean(f, t0: int, t1: int) -> float:
 
 
 # ---------------------------------------------------------- simulation
-def simulate(candles: pd.DataFrame, fund, i: int, d: int) -> dict | None:
+def simulate(candles: pd.DataFrame, fund, i: int, d: int, sl_mult: float = SL_MULT,
+             tp_mult: float = TP_MULT, max_hold: int = MAX_HOLD) -> dict | None:
     """Triple-barrier exit from entry candle i in direction d (+1 long, -1 short)."""
     if i < 1 or i >= len(candles):
         return None
@@ -89,13 +90,12 @@ def simulate(candles: pd.DataFrame, fund, i: int, d: int) -> dict | None:
         return None
     entry = candles.at[i, "o"]
     t_entry = int(candles.at[i, "t"])
-    sl = entry - d * SL_MULT * atr
-    tp = entry + d * TP_MULT * atr
-    last = min(i + MAX_HOLD - 1, len(candles) - 1)
+    sl = entry - d * sl_mult * atr
+    tp = entry + d * tp_mult * atr
+    last = min(i + max_hold - 1, len(candles) - 1)
     exit_px, exit_j, reason = None, last, "timeout"
     for j in range(i, last + 1):
-        hi, lo = candles.at[j, "h"], candles.at[j, "l"]
-        o = candles.at[j, "o"]
+        hi, lo, o = candles.at[j, "h"], candles.at[j, "l"], candles.at[j, "o"]
         if d == 1:
             hit_sl, hit_tp = lo <= sl, hi >= tp
         else:
@@ -114,7 +114,7 @@ def simulate(candles: pd.DataFrame, fund, i: int, d: int) -> dict | None:
     gross = d * (exit_px - entry) / entry
     fund_cost = -d * funding_sum(fund, t_entry, t_exit)
     net = gross - COST + fund_cost
-    risk = SL_MULT * atr / entry
+    risk = sl_mult * atr / entry
     return {"entry_idx": i, "exit_idx": exit_j, "t_entry": t_entry, "t_exit": t_exit,
             "dir": d, "reason": reason, "net": net, "R": net / risk,
             "label": 1 if reason == "TP" else 0}
