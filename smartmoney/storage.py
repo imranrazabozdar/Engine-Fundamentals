@@ -23,9 +23,24 @@ CREATE TABLE IF NOT EXISTS leaderboard (
     all_time_pnl    REAL,
     all_time_roi    REAL,
     month_pnl       REAL,
+    month_vlm       REAL,
     week_pnl        REAL,
     day_pnl         REAL,
     PRIMARY KEY (fetched_at, eth_address)
+);
+CREATE TABLE IF NOT EXISTS wallets (
+    address     TEXT PRIMARY KEY,
+    is_hft      INTEGER NOT NULL DEFAULT 0,
+    updated_at  INTEGER
+);
+CREATE TABLE IF NOT EXISTS user_funding (
+    user        TEXT    NOT NULL,
+    time        INTEGER NOT NULL,
+    coin        TEXT    NOT NULL,
+    usdc        REAL,
+    szi         REAL,
+    funding_rate REAL,
+    PRIMARY KEY (user, time, coin)
 );
 CREATE TABLE IF NOT EXISTS fills (
     user        TEXT    NOT NULL,
@@ -85,7 +100,16 @@ def connect(path: Path = config.DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was first created."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(leaderboard)")}
+    if "month_vlm" not in cols:
+        conn.execute("ALTER TABLE leaderboard ADD COLUMN month_vlm REAL")
+        conn.commit()
 
 
 @contextmanager

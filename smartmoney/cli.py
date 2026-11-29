@@ -41,22 +41,26 @@ def cmd_export(args, conn, client):
         log.info("%s.parquet: %d rows", table, n)
 
 
+SHOW_COLS = ["rank", "address", "round_trips", "median_hold_hours", "win_rate",
+             "profit_factor", "r_expectancy", "consistency", "net_pnl", "score"]
+
+
 def cmd_rank(args, conn, client):
-    from .ranking import build_wallet_table, rank_swing_traders
+    import pandas as pd
+    from .ranking import apply_gates, build_wallet_table, rank_swing_traders
     table = build_wallet_table(conn)
     config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     table.to_csv(config.OUTPUT_DIR / "all_wallet_metrics.csv", index=False)
     top = rank_swing_traders(table)
     top.to_csv(config.OUTPUT_DIR / "top_swing_traders.csv", index=False)
-    log.info("Wallets with metrics: %d; swing traders: %d",
-             len(table), int((table["avg_hold_hours"] > config.SWING_MIN_HOLD_HOURS).sum()))
-    with_pd_display(top)
-
-
-def with_pd_display(top):
-    import pandas as pd
-    with pd.option_context("display.width", 200, "display.max_columns", 20):
-        print(top.to_string(index=False))
+    log.info("Wallets with metrics: %d; passing gates: %d",
+             len(table), len(apply_gates(table)))
+    if top.empty:
+        print("No wallets passed the gates.")
+        return
+    with pd.option_context("display.width", 220, "display.max_columns", 20,
+                           "display.float_format", "{:.3f}".format):
+        print(top[SHOW_COLS].to_string(index=False))
 
 
 def cmd_all(args, conn, client):

@@ -1,4 +1,4 @@
-"""Central configuration: endpoints, universe, time windows and paths."""
+"""Central configuration: endpoints, universe, time windows, filters and paths."""
 from pathlib import Path
 
 INFO_URL = "https://api.hyperliquid.xyz/info"
@@ -11,20 +11,32 @@ INTERVALS = ["1h", "4h"]
 # Research window (days). 3 years by default.
 HISTORY_DAYS = 3 * 365
 
-# Wallet selection and ranking
-TOP_WALLETS = 200          # leaderboard wallets (by all-time PnL) whose fills we fetch
-SWING_MIN_HOLD_HOURS = 4   # keep traders whose average holding time exceeds this
-TOP_N = 20                 # output size of the ranking
+# --- Wallet pre-filter (leaderboard -> candidates) --------------------------
+MIN_ACCOUNT_VALUE = 50_000          # USD
+MAX_VOLUME_TO_EQUITY = 150          # 30d volume / account value; excludes MM / delta-neutral bots
+CANDIDATE_WALLETS = 300             # number of candidates whose fills we pull (by all-time PnL)
+
+# --- HFT early exit ----------------------------------------------------------
+# If the first page of fills (2000 fills) spans less than this, the wallet is flagged is_hft.
+HFT_MIN_SPAN_DAYS = 7
+
+# --- Fill / funding pagination ----------------------------------------------
 FILLS_PAGE_LIMIT = 2000    # the API returns at most 2000 fills per call
 MAX_FILL_PAGES = 500       # safety cap per wallet
+MAX_FUNDING_PAGES = 500
 
-# Ranking weights (equal by default). Keys must match columns in ranking.py.
+# --- Swing-trader gates and ranking -----------------------------------------
+MIN_MEDIAN_HOLD_HOURS = 4
+MIN_ROUND_TRIPS = 25
+MIN_PROFIT_FACTOR = 1.4
+TOP_N = 25
+
+# Scale-independent ranking weights (percentile-based). Drawdown/Sharpe are
+# reported but not used for ranking because historical equity is not public.
 RANK_WEIGHTS = {
-    "sharpe": 1.0,
-    "max_drawdown_pct": 1.0,   # lower is better
+    "r_expectancy": 1.0,
+    "profit_factor": 1.0,
     "consistency": 1.0,
-    "trade_count": 1.0,
-    "avg_hold_hours": 0.5,
 }
 
 ROOT = Path(__file__).resolve().parent.parent

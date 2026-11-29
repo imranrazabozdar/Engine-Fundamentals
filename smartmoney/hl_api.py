@@ -95,6 +95,19 @@ class HyperliquidClient:
             cursor = max(f["time"] for f in page) + 1
 
 
+def iter_user_funding(client: HyperliquidClient, user: str, start_ms: int,
+                      max_pages: int = config.MAX_FUNDING_PAGES) -> Iterator[list[dict]]:
+    """Funding payments received/paid by a wallet, paged forward by time."""
+    cursor = start_ms
+    for _ in range(max_pages):
+        page = client.post_info({"type": "userFunding", "user": user,
+                                 "startTime": cursor}) or []
+        if not page:
+            return
+        yield page
+        cursor = max(r["time"] for r in page) + 1
+
+
 def iter_paginated_candles(client: HyperliquidClient, coin: str, interval: str,
                            start_ms: int, end_ms: int) -> Iterator[list[dict]]:
     """Walk forward through candleSnapshot pages (the API caps page size)."""
