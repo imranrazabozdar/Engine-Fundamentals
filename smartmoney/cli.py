@@ -71,9 +71,29 @@ def cmd_all(args, conn, client):
     cmd_rank(args, conn, client)
 
 
+def cmd_phase2(args, conn, client):
+    """Step 1 discipline filter (relaxed selection) + Step 2 OOS ablation."""
+    import pandas as pd
+    from .discipline import relaxed_top, run_discipline
+    from .backtest import run_phase2
+    table, trades, _ = run_discipline(conn)
+    table.to_csv(config.OUTPUT_DIR / "discipline_gates.csv", index=False)
+    top = relaxed_top(table, trades)
+    top.to_csv(config.OUTPUT_DIR / "disciplined_swing_traders.csv", index=False)
+    trades[trades["user"].isin(top["address"])].to_csv(
+        config.OUTPUT_DIR / "disciplined_trades.csv", index=False)
+    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
+        print(top.to_string(index=False))
+    table_oos, info = run_phase2(conn, trades[trades["user"].isin(top["address"])])
+    table_oos.to_csv(config.OUTPUT_DIR / "phase2_oos_comparison.csv")
+    print(info)
+    with pd.option_context("display.width", 220, "display.float_format", "{:.3f}".format):
+        print(table_oos.to_string())
+
+
 COMMANDS = {
     "wallets": cmd_wallets, "market": cmd_market, "oi": cmd_oi,
-    "export": cmd_export, "rank": cmd_rank, "all": cmd_all,
+    "export": cmd_export, "rank": cmd_rank, "all": cmd_all, "phase2": cmd_phase2,
 }
 
 

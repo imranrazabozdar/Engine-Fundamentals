@@ -164,9 +164,8 @@ def run_discipline(conn: sqlite3.Connection, top_n: int = 20):
         trades = detailed_trades(f, fund_by.get(addr))
         result = wallet_discipline(trades, int(f["time"].min()))
         rows.append({"address": addr, **result})
-        if result["pass"]:
-            t = trades[trades["open_t"] >= int(f["time"].min()) + BOUNDARY_HOURS * 3_600_000]
-            kept_trades.append(t.assign(user=addr))
+        t = trades[trades["open_t"] >= int(f["time"].min()) + BOUNDARY_HOURS * 3_600_000]
+        kept_trades.append(t.assign(user=addr))
 
     table = pd.DataFrame(rows)
     trades_out = pd.concat(kept_trades, ignore_index=True) if kept_trades else pd.DataFrame()
@@ -182,3 +181,30 @@ def run_discipline(conn: sqlite3.Connection, top_n: int = 20):
         "clean_net_pnl": "net_pnl"})
     top = rank_swing_traders(ranking_input, top_n=top_n)
     return table, trades_out[trades_out["user"].isin(top["address"])].reset_index(drop=True), top
+
+
+def relaxed_top(table: pd.DataFrame, trades: pd.DataFrame, top_n: int = 20) -> pd.DataFrame:
+    """RELAXED selection (user-approved deviation from the strict spec).
+
+    Hard gates kept: >=40 clean trades, median hold 4-240h, profit factor <= 25.
+    Rate gates (size CV, revenge sizing, averaging down, tail loss) become score
+    components: final score = 0.5 * Phase-1 score + 0.5 * discipline score, where the
+    discipline score is the mean percentile of the four rate metrics (lower = better).
+    """
+    hard = table[(table["trades_clean"] >= MIN_TRADES)
+                 & (table["median_hold_hours_clean"].between(MIN_MEDIAN_HOLD, MAX_MEDIAN_HOLD))
+                 & (table["clean_profit_factor"] <= MAX_PROFIT_FACTOR)].copy()
+    if hard.empty:
+        return hard
+    soft = ["size_cv", "revenge_violations", "avg_down_share", "tail_loss_mult"]
+    disc = np.mean([hard[c].astype(float).fillna(np.inf).rank(pct=True, method="average")
+                    .to_numpy() for c in soft], axis=0)
+    hard["discipline_score"] = 1 - disc  # higher = more disciplined
+    p1 = np.mean([hard["clean_r_expectancy"].fillna(-np.inf).rank(pct=True).to_numpy(),
+                  hard["clean_profit_factor"].rank(pct=True).to_numpy(),
+                  hard["clean_consistency"].fillna(-np.inf).rank(pct=True).to_numpy()], axis=0)
+    hard["phase1_score"] = p1
+    hard["final_score"] = 0.5 * hard["phase1_score"] + 0.5 * hard["discipline_score"]
+    top = hard.sort_values("final_score", ascending=False).head(top_n).reset_index(drop=True)
+    top.insert(0, "rank", range(1, len(top) + 1))
+    return top
