@@ -34,4 +34,4 @@ PARQUET_DIR = DATA_DIR / "parquet"
 OUTPUT_DIR = DATA_DIR / "output"
 
 # Pause between info API calls (seconds) to stay under rate limits.
-REQUEST_INTERVAL = 0.25
+REQUEST_INTERVAL = 0.5

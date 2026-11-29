@@ -23,8 +23,11 @@ class HyperliquidClient:
         self._last_call = 0.0
 
     # ------------------------------------------------------------------ core
-    def post_info(self, payload: dict, retries: int = 5):
-        """POST to /info with throttling and exponential-backoff retries."""
+    def post_info(self, payload: dict, retries: int = 10):
+        """POST to /info with throttling and exponential-backoff retries.
+
+        Rate-limit (429) responses back off much longer than other errors.
+        """
         for attempt in range(retries):
             wait = self.min_interval - (time.monotonic() - self._last_call)
             if wait > 0:
@@ -32,7 +35,12 @@ class HyperliquidClient:
             try:
                 resp = self.session.post(self.info_url, json=payload, timeout=30)
                 self._last_call = time.monotonic()
-                if resp.status_code == 429 or resp.status_code >= 500:
+                if resp.status_code == 429:
+                    if attempt == retries - 1:
+                        resp.raise_for_status()
+                    time.sleep(min(60, 5 * 2 ** attempt))
+                    continue
+                if resp.status_code >= 500:
                     raise requests.HTTPError(f"HTTP {resp.status_code}")
                 resp.raise_for_status()
                 return resp.json()
