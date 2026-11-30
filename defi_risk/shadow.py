@@ -26,9 +26,10 @@ def default_market(token: str, chain: str) -> dict | None:
 
 
 def default_security(token: str, chain: str) -> dict | None:
+    """GoPlus state, or None when unavailable (rate limited, error, or no record)."""
     try:
         return ls.goplus_security(token, chain)
-    except ls.RateLimited:
+    except (ls.RateLimited, RuntimeError, ValueError, OSError):
         return None
 
 

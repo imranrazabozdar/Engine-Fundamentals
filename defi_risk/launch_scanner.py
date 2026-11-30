@@ -494,6 +494,8 @@ def goplus_security(token: str, chain: str, timeout: int = TIMEOUT) -> dict | No
     r = send_with_retry(lambda: requests.get(url, headers=headers, timeout=timeout))
     r.raise_for_status()
     body = r.json()
+    if str(body.get("code")) == "4029":  # GoPlus rate-limit code, sent in the JSON body
+        raise RateLimited(f"goplus {body.get('code')}: {body.get('message')}")
     if str(body.get("code")) != "1":
         raise RuntimeError(f"goplus error {body.get('code')}: {body.get('message')}")
     result = body.get("result") or {}

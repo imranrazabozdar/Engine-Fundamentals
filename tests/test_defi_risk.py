@@ -1432,3 +1432,19 @@ def test_combined_pdf_includes_radar_section(tmp_path):
     assert with_radar.startswith(b"%PDF-") and without.startswith(b"%PDF-")
     assert _pdf_pages(with_radar) >= 1
     assert len(with_radar) > len(without)  # the radar rows add content
+
+
+def test_goplus_body_rate_limit_code_4029_is_rate_limited(monkeypatch):
+    _no_sleep(monkeypatch)
+    monkeypatch.setattr(ls.requests, "get", lambda url, headers=None, timeout=None:
+                        _FakeResp({"code": 4029, "message": "too many requests"}))
+    with pytest.raises(ls.RateLimited):
+        ls.goplus_security("0xT", "base")
+
+
+def test_shadow_default_security_returns_none_when_goplus_fails(monkeypatch):
+    from defi_risk import shadow
+    def fail(*a, **k):
+        raise RuntimeError("goplus error 4029: too many requests")
+    monkeypatch.setattr(shadow.ls, "goplus_security", fail)
+    assert shadow.default_security("0xT", "base") is None
