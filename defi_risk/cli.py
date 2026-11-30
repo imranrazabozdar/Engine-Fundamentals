@@ -213,15 +213,18 @@ def cmd_discover(args) -> int:
     for rec in res["qualified"]:
         db.save_pool(conn, {**rec, "checked_at": ts})
     audit = launch_scanner.run_evm_audits(conn, res)
-    print(f"EVM audits (discovery): {audit['discovery'].get('audited', 0)} saved"
-          + (f", skipped {audit['discovery'].get('skipped')}" if audit["discovery"].get("skipped") else ""))
+    d = audit["discovery"]
+    print(f"EVM audits (discovery): {d.get('audited', 0)} saved "
+          f"({d.get('queued_qualifying', 0)} qualifying pool(s) queued)")
     w = audit["watchlist"]
     if w:
         print(f"Watchlist: {w.get('audited', 0)} audited")
         for key, st in w.get("flows", {}).items():
             print(f"  flow {key}: {st}")
     for note in audit["notes"]:
-        print(f"note: {note}")
+        print(f"WARNING: {note}")
+    for warn in audit["warnings"]:
+        print(f"WARNING: EVM audit {warn}")
     if args.email or args.always_email:
         from . import emailer, report_pdf
         out = report_pdf.build_pdf(conn, ROOT_DATA / "defi_risk_report.pdf")

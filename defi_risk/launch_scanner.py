@@ -559,31 +559,59 @@ def load_watchlist(path: Path | str = WATCHLIST_PATH) -> tuple[list[tuple[str, s
     return out, note
 
 
+def safe_reason(exc: BaseException) -> str:
+    """One-line reason for a log. The API key value is redacted if it appears in the message."""
+    msg = str(exc).replace("\n", " ")
+    key = os.environ.get("ETHERSCAN_API_KEY")
+    if key:
+        msg = msg.replace(key, "***")
+    msg = msg[:160]
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def audit_evm_candidates(candidates: list[tuple[str, str]], audit_fn,
-                         limit: int = AUDIT_LIMIT, sleeper=time.sleep) -> dict:
-    """Audit up to `limit` verified EVM contracts. Unverified ones do not count toward the limit."""
-    audited, skipped = [], Counter()
+                         limit: int = AUDIT_LIMIT, sleeper=time.sleep,
+                         required: list[tuple[str, str]] | None = None) -> dict:
+    """Audit EVM contracts.
+
+    `required` (qualifying pools without a saved audit) is always audited and does not count
+    toward the limit. `candidates` are audited until `limit` verified contracts are saved.
+    Unverified or failing contracts are reported in `warnings` as (chain, address, reason).
+    """
+    audited, skipped, warnings = [], Counter(), []
     seen = set()
-    for chain, addr in candidates:
-        if chain not in EVM_CHAINS:
-            continue
-        key = (chain, addr.lower())
-        if key in seen:
-            continue
-        seen.add(key)
-        if len(audited) >= limit:
-            break
+
+    def audit_one(chain: str, addr: str) -> bool:
         try:
             rep = audit_fn(addr, chain)
         except Exception as e:  # one failing contract must not stop the scan
             skipped[type(e).__name__] += 1
-            continue
+            warnings.append((chain, addr, safe_reason(e)))
+            return False
         if not rep.get("is_verified"):
             skipped["unverified"] += 1
-            continue
+            warnings.append((chain, addr, "source not verified on the explorer"))
+            return False
         audited.append(rep)
         sleeper(AUDIT_PAUSE_SECONDS)
-    return {"audited": audited, "skipped": dict(skipped)}
+        return True
+
+    for chain, addr in required or []:
+        if chain not in EVM_CHAINS or (chain, addr.lower()) in seen:
+            continue
+        seen.add((chain, addr.lower()))
+        audit_one(chain, addr)
+
+    count = 0
+    for chain, addr in candidates:
+        if chain not in EVM_CHAINS or (chain, addr.lower()) in seen:
+            continue
+        seen.add((chain, addr.lower()))
+        if count >= limit:
+            break
+        if audit_one(chain, addr):
+            count += 1
+    return {"audited": audited, "skipped": dict(skipped), "warnings": warnings}
 
 
 def watch_flow(conn, chain: str, addr: str, days: float = 7, fetch_logs=None, price_fn=None) -> dict:
@@ -611,26 +639,39 @@ def watch_flow(conn, chain: str, addr: str, days: float = 7, fetch_logs=None, pr
     return {"status": f"ok ({len(rows)} days, {used})", "alerts": len(res["alerts"])}
 
 
+def existing_audit_keys(conn) -> set[tuple[str, str]]:
+    return {(r[0].lower(), r[1]) for r in conn.execute("SELECT address, chain FROM contract_audits")}
+
+
 def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=WATCHLIST_PATH,
                    sleeper=time.sleep) -> dict:
-    """Audit EVM candidates from a discover run, then the custom watchlist (audit + flow check).
+    """EVM audits for a discover run, then the custom watchlist (audit + flow check).
 
-    Results are saved to contract_audits (and tvl_flows for watchlist flow checks).
-    Returns counts and skip reasons only. No secrets, no email addresses.
+    1. Qualifying EVM pools with no saved audit are always audited.
+    2. Up to AUDIT_LIMIT verified EVM candidates from the rest of the scan are audited.
+    3. Watchlist contracts are audited and flow-checked.
+    Warnings are plain one-line strings. They never include secret values.
     """
-    summary = {"discovery": {}, "watchlist": {}, "notes": []}
+    summary = {"discovery": {}, "watchlist": {}, "notes": [], "warnings": []}
     if audit_fn is None:
         if not os.environ.get("ETHERSCAN_API_KEY"):
             summary["notes"].append("ETHERSCAN_API_KEY not set; EVM audits skipped")
             return summary
         audit_fn = lambda a, c: _ca.audit_contract(address=a, chain=c)  # noqa: E731
     flow_fn = flow_fn or (lambda c, a: watch_flow(conn, c, a))
-    candidates = [(r["chain"], r["token_address"]) for r in res.get("qualified", [])]
-    candidates += [(r["chain"], r["token_address"]) for r in res.get("rejected", [])]
-    out = audit_evm_candidates(candidates, audit_fn, sleeper=sleeper)
+
+    existing = existing_audit_keys(conn)
+    qualifying = [(r["chain"], r["token_address"]) for r in res.get("qualified", [])
+                  if r["chain"] in EVM_CHAINS]
+    others = [(r["chain"], r["token_address"]) for r in res.get("rejected", [])
+              if r["chain"] in EVM_CHAINS]
+    required = [c for c in qualifying if (c[1].lower(), c[0]) not in existing]
+    out = audit_evm_candidates(others, audit_fn, sleeper=sleeper, required=required)
     for rep in out["audited"]:
         _db.save_audit(conn, rep)
-    summary["discovery"] = {"audited": len(out["audited"]), "skipped": out["skipped"]}
+    summary["discovery"] = {"audited": len(out["audited"]), "skipped": out["skipped"],
+                            "queued_qualifying": len(required)}
+    summary["warnings"] += [f"skipped {chain} {addr}: {reason}" for chain, addr, reason in out["warnings"]]
 
     entries, note = load_watchlist(watchlist_path)
     if note:
@@ -641,7 +682,10 @@ def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=
             rep = audit_fn(addr, chain)
         except Exception as e:
             watch["skipped"][type(e).__name__] = watch["skipped"].get(type(e).__name__, 0) + 1
+            summary["warnings"].append(f"watchlist {chain} {addr}: {safe_reason(e)}")
             continue
+        if not rep.get("is_verified"):
+            summary["warnings"].append(f"watchlist {chain} {addr}: source not verified on the explorer")
         _db.save_audit(conn, rep)
         watch["audited"] += 1
         try:

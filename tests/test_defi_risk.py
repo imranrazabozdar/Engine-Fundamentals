@@ -1581,3 +1581,97 @@ def test_section4_lists_persisted_audits(tmp_path):
     assert report_pdf.snapshot_stats(conn)["audits"] == 2
     full = report_pdf.build_pdf_bytes(conn, generated_at=0, radar_db=tmp_path / "none.db")
     assert full.startswith(b"%PDF-") and len(full) > len(empty)
+
+
+# --- EVM audit queue, warnings and the Section 2 high-risk note ----------------------------
+def test_high_risk_warning_for_qualifying_evm_token_only():
+    from defi_risk import report_pdf as rp
+    tok = "0x" + "7" * 40
+    pools = [{"token_address": tok, "chain": "base"},
+             {"token_address": "0x" + "8" * 40, "chain": "bsc"},           # no audit saved
+             {"token_address": "7k35SolMint", "chain": "sol"}]             # Solana: never audited here
+    audits = [{"address": tok, "chain": "base", "name": "BackdoorTax", "risk_score": 72.0,
+               "admin_privileges_json": json.dumps({"upgradeable_proxy": ["delegatecall"],
+                                                    "admin_vault_sweep": ["emergencyWithdraw"]})},
+              {"address": "7k35SolMint", "chain": "sol", "name": "x", "risk_score": 90,
+               "admin_privileges_json": "{}"}]
+    out = rp.high_risk_warnings(pools, audits)
+    assert len(out) == 1 and out[0]["token"] == tok and out[0]["score"] == 72.0
+    text = rp.warning_text(out[0])
+    assert text.startswith("WARNING: BackdoorTax (base 0x") and "72" in text
+    assert "admin_vault_sweep, upgradeable_proxy" in text and "GoPlus" in text
+
+
+def test_high_risk_threshold_is_strictly_above_fifty():
+    from defi_risk import report_pdf as rp
+    tok = "0x" + "6" * 40
+    pools = [{"token_address": tok, "chain": "eth"}]
+    at_50 = [{"address": tok, "chain": "eth", "name": "A", "risk_score": 50, "admin_privileges_json": "{}"}]
+    over = [{"address": tok, "chain": "eth", "name": "A", "risk_score": 51, "admin_privileges_json": "{}"}]
+    assert rp.high_risk_warnings(pools, at_50) == []
+    assert len(rp.high_risk_warnings(pools, over)) == 1
+
+
+def test_high_risk_pdf_builds_with_warning_present(tmp_path):
+    from defi_risk import db, report_pdf
+    conn = db.connect(tmp_path / "hr.db")
+    tok = "0x" + "5" * 40
+    _pool(conn, tok, lp=40_000, mcap=400_000)
+    conn.execute("UPDATE pool_metrics SET chain='base' WHERE token_address=?", (tok,))
+    conn.commit()
+    db.save_audit(conn, {"address": tok, "chain": "base", "name": "RugBase", "is_verified": True,
+                         "yield_mechanism": "unbacked_internal_balance_payout", "risk_score": 70,
+                         "admin_privileges": {"admin_vault_sweep": ["emergencyWithdraw"]}, "audited_at": 1})
+    data = report_pdf.build_pdf_bytes(conn, generated_at=0, radar_db=tmp_path / "none.db")
+    assert data.startswith(b"%PDF-") and _pdf_pages(data) >= 1
+
+
+def test_audit_queue_always_includes_unaudited_qualifying_pools(tmp_path):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "queue.db")
+    q = "0x" + "1" * 40
+    already = "0x" + "2" * 40
+    db.save_audit(conn, _rep(already, "base"))              # qualifying but already audited
+    others = [("base", "0x" + f"{i:040x}") for i in range(10, 18)]  # 8 non-qualifying candidates
+    res = {"qualified": [{"token_address": q, "chain": "base"},
+                         {"token_address": already, "chain": "base"}],
+           "rejected": [{"token_address": a, "chain": c, "code": "low_lp_usd"} for c, a in others]}
+    seen = []
+
+    def audit(addr, chain):
+        seen.append(addr)
+        return _rep(addr, chain)
+    summary = ls.run_evm_audits(conn, res, audit_fn=audit, flow_fn=lambda c, a: {"status": "ok"},
+                                watchlist_path=tmp_path / "none.json", sleeper=lambda s: None)
+    assert q in seen and already not in seen          # qualifying pool queued once, saved one skipped
+    assert summary["discovery"]["queued_qualifying"] == 1
+    assert len([a for a in seen if a != q]) == 5      # others still capped at five
+
+
+def test_failures_become_one_line_warnings_without_the_key(tmp_path, monkeypatch):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "warn.db")
+    secret = "SECRET-KEY-VALUE-123"
+    monkeypatch.setenv("ETHERSCAN_API_KEY", secret)
+    res = {"qualified": [{"token_address": "0x" + "a" * 40, "chain": "base"}],
+           "rejected": [{"token_address": "0x" + "b" * 40, "chain": "bsc", "code": "low_lp_usd"},
+                        {"token_address": "0x" + "c" * 40, "chain": "eth", "code": "low_lp_usd"}]}
+
+    def audit(addr, chain):
+        if addr == "0x" + "a" * 40:
+            raise RuntimeError(f"explorer error: Invalid API Key {secret}")
+        return {**_rep(addr, chain), "is_verified": addr != "0x" + "b" * 40}
+    summary = ls.run_evm_audits(conn, res, audit_fn=audit, flow_fn=lambda c, a: {"status": "ok"},
+                                watchlist_path=tmp_path / "none.json", sleeper=lambda s: None)
+    warns = summary["warnings"]
+    assert any("base 0x" + "a" * 40 in w and "RuntimeError" in w for w in warns)
+    assert any("bsc 0x" + "b" * 40 in w and "not verified" in w for w in warns)
+    assert all(secret not in w for w in warns) and any("***" in w for w in warns)
+    assert all("\n" not in w for w in warns)
+
+
+def test_safe_reason_truncates_and_redacts(monkeypatch):
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "abc123KEY")
+    r = ls.safe_reason(ValueError("bad key abc123KEY\nnext line " + "x" * 300))
+    assert "abc123KEY" not in r and "\n" not in r and len(r) <= 200
+    assert r.startswith("ValueError: ")

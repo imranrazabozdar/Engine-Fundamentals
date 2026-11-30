@@ -13,6 +13,7 @@ for dashes, quotes or ellipses.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -25,6 +26,8 @@ from . import shadow
 from .report_html import _latest_audits, _latest_pools
 
 RUG_LP_PCT = 20.0
+HIGH_RISK_SCORE = 50
+EVM_CHAINS = ("eth", "base", "bsc")
 RADAR_DB = Path(__file__).resolve().parents[1] / "data" / "opportunity_radar.db"
 RADAR_WINDOW_DAYS = 7
 RADAR_TOP_N = 15
@@ -63,6 +66,36 @@ def _date(ts) -> str:
     if not ts:
         return "unknown"
     return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def high_risk_warnings(qualifying_pools, audits, threshold: float = HIGH_RISK_SCORE) -> list[dict]:
+    """Qualifying EVM tokens whose saved contract audit scores above `threshold`.
+
+    GoPlus can pass a token while its Solidity source still has backdoor-style admin controls,
+    so these are listed beneath the pool table rather than treated as clean.
+    """
+    by_key = {(a["address"].lower(), a["chain"]): a for a in audits}
+    out = []
+    for p in qualifying_pools:
+        if p["chain"] not in EVM_CHAINS:
+            continue
+        a = by_key.get((p["token_address"].lower(), p["chain"]))
+        if a is None or (a["risk_score"] or 0) <= threshold:
+            continue
+        try:
+            controls = sorted(json.loads(a["admin_privileges_json"] or "{}").keys())
+        except ValueError:
+            controls = []
+        out.append({"token": p["token_address"], "chain": p["chain"],
+                    "name": a["name"] or "unnamed", "score": float(a["risk_score"]),
+                    "controls": ", ".join(controls) or "none listed"})
+    return out
+
+
+def warning_text(w: dict) -> str:
+    return (f"WARNING: {w['name']} ({w['chain']} {w['token']}) has a Solidity audit score of "
+            f"{w['score']:.0f} (above {HIGH_RISK_SCORE}) with admin controls: {w['controls']}. "
+            "Passing GoPlus checks does not clear this. Treat as high risk until reviewed.")
 
 
 def shadow_alerts(conn) -> list[dict]:
@@ -210,10 +243,11 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
 
     # 2. Qualifying pools
     pdf.section("2. Qualifying pools")
-    rows, solana_unknown = [], 0
+    rows, solana_unknown, qual = [], 0, []
     for p in _latest_pools(conn):
         if ls.reject_code(dict(p)) is not None:
             continue
+        qual.append(dict(p))
         if p["chain"] == "sol" and (p["sell_tax_pct"] is None or p["is_honeypot"] is None):
             solana_unknown += 1
         rows.append([p["token_address"], p["chain"], p["pool_type"] or "n/a",
@@ -225,6 +259,8 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
     pdf.table(["Token", "Chain", "DEX", "LP USD", "Mkt cap USD", "LP/MCap", "Sell tax",
                "Honeypot", "Mintable"],
               [70, 14, 26, 30, 34, 22, 22, 22, 22], rows[:60])
+    for w in high_risk_warnings(qual, _latest_audits(conn)):
+        pdf.note(warning_text(w))
     if solana_unknown:
         pdf.note(f"Note: {solana_unknown} Solana token(s) show n/a for sell tax and honeypot. "
                  "GoPlus does not report these checks for Solana tokens, so they are unknown, "
