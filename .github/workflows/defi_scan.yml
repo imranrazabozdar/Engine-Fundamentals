@@ -48,7 +48,7 @@ jobs:
           SOLANA_RPC_URL: ${{ secrets.SOLANA_RPC_URL }}
           BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
           BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
-        run: python -m defi_risk.cli discover --limit 30 --safe-only
+        run: python -m defi_risk.cli discover --limit 30 --safe-only --chains base,bsc,eth,solana
 
       - name: Track shadow observations
         run: python -m defi_risk.cli shadow-track
