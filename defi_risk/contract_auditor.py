@@ -185,3 +185,169 @@ def fetch_event_logs(address: str, chain: str, from_block: int, to_block: int,
     if body.get("status") != "1":
         raise RuntimeError(f"explorer error: {body.get('message')} {body.get('result')}")
     return body["result"]
+
+
+# --- Keccak-256 and EVM log decoding ------------------------------------------
+# Pure-Python Keccak-256 (the pre-NIST variant used by Ethereum, not SHA3-256).
+_MASK = (1 << 64) - 1
+_RC = [0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000,
+       0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+       0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+       0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
+       0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
+       0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008]
+# _ROT[x][y]: rotation offsets (rho step)
+_ROT = [[0, 36, 3, 41, 18], [1, 44, 10, 45, 2], [62, 6, 43, 15, 61],
+        [28, 55, 25, 21, 56], [27, 20, 39, 8, 14]]
+
+
+def _rotl(v: int, n: int) -> int:
+    n %= 64
+    return v if n == 0 else ((v << n) | (v >> (64 - n))) & _MASK
+
+
+def _keccak_f(A):
+    for rnd in range(24):
+        C = [A[x][0] ^ A[x][1] ^ A[x][2] ^ A[x][3] ^ A[x][4] for x in range(5)]
+        D = [C[(x - 1) % 5] ^ _rotl(C[(x + 1) % 5], 1) for x in range(5)]
+        A = [[A[x][y] ^ D[x] for y in range(5)] for x in range(5)]
+        B = [[0] * 5 for _ in range(5)]
+        for x in range(5):
+            for y in range(5):
+                B[y][(2 * x + 3 * y) % 5] = _rotl(A[x][y], _ROT[x][y])
+        A = [[B[x][y] ^ ((~B[(x + 1) % 5][y] & _MASK) & B[(x + 2) % 5][y])
+              for y in range(5)] for x in range(5)]
+        A[0][0] ^= _RC[rnd]
+    return A
+
+
+def keccak256(data: bytes) -> bytes:
+    rate = 136
+    msg = bytearray(data) + b"\x01"
+    while len(msg) % rate:
+        msg.append(0)
+    msg[-1] |= 0x80
+    A = [[0] * 5 for _ in range(5)]
+    for off in range(0, len(msg), rate):
+        block = msg[off:off + rate]
+        for i in range(rate // 8):
+            A[i % 5][i // 5] ^= int.from_bytes(block[8 * i:8 * i + 8], "little")
+        A = _keccak_f(A)
+    out = b""
+    for i in range(4):
+        out += A[i % 5][i // 5].to_bytes(8, "little")
+    return out
+
+
+def event_topic(signature: str) -> str:
+    return "0x" + keccak256(signature.encode()).hex()
+
+
+TRANSFER_TOPIC = event_topic("Transfer(address,address,uint256)")
+DEPOSIT_TOPIC = event_topic("Deposit(address,uint256)")        # WETH-style: dst indexed
+WITHDRAWAL_TOPIC = event_topic("Withdrawal(address,uint256)")  # WETH-style: src indexed
+EVENT_TOPICS = {"Transfer": TRANSFER_TOPIC, "Deposit": DEPOSIT_TOPIC,
+                "Withdrawal": WITHDRAWAL_TOPIC}
+BLOCKS_PER_DAY = {"eth": 7200, "bsc": 28800, "base": 43200}
+
+
+def _hex_int(x) -> int:
+    if isinstance(x, int):
+        return x
+    return int(x, 16) if isinstance(x, str) and x.startswith("0x") else int(x)
+
+
+def topic_address(topic: str) -> str:
+    """Address from a 32-byte indexed topic (last 20 bytes)."""
+    t = topic[2:] if topic.startswith("0x") else topic
+    if len(t) != 64:
+        raise ValueError("indexed address topic must be 32 bytes")
+    return "0x" + t[-40:].lower()
+
+
+def decode_log(log: dict) -> dict | None:
+    """Decode one explorer log into {kind, src, dst, amount_raw, timestamp, block, tx}.
+
+    Standard layouts (32-byte words):
+      Transfer(address indexed from, address indexed to, uint256 value)
+      Deposit(address indexed dst, uint256 wad)
+      Withdrawal(address indexed src, uint256 wad)
+    Returns None for logs that are not one of these events.
+    """
+    topics = log.get("topics") or []
+    if not topics:
+        return None
+    t0 = topics[0].lower()
+    data = log.get("data", "0x")
+    data = data[2:] if data.startswith("0x") else data
+    if len(data) < 64:
+        return None
+    amount = int(data[:64], 16)
+    ts = _hex_int(log.get("timeStamp", log.get("timestamp", 0)))
+    base = {"amount_raw": amount, "timestamp": ts,
+            "block": _hex_int(log.get("blockNumber", 0)), "tx": log.get("transactionHash")}
+    if t0 == TRANSFER_TOPIC and len(topics) >= 3:
+        return {"kind": "Transfer", "src": topic_address(topics[1]),
+                "dst": topic_address(topics[2]), **base}
+    if t0 == DEPOSIT_TOPIC and len(topics) >= 2:
+        return {"kind": "Deposit", "src": None, "dst": topic_address(topics[1]), **base}
+    if t0 == WITHDRAWAL_TOPIC and len(topics) >= 2:
+        return {"kind": "Withdrawal", "src": topic_address(topics[1]), "dst": None, **base}
+    return None
+
+
+def decode_logs(logs: list[dict]) -> list[dict]:
+    return [d for d in (decode_log(lg) for lg in logs) if d is not None]
+
+
+def fetch_latest_block(chain: str, api_key: str | None = None) -> int:
+    api_key = api_key or os.environ.get("ETHERSCAN_API_KEY")
+    if not api_key:
+        raise RuntimeError("ETHERSCAN_API_KEY is not set")
+    r = requests.get(ETHERSCAN_V2, params={"chainid": CHAINS[chain], "module": "proxy",
+                                           "action": "eth_blockNumber", "apikey": api_key},
+                     timeout=TIMEOUT)
+    r.raise_for_status()
+    return int(r.json()["result"], 16)
+
+
+def fetch_decoded_logs(address: str, chain: str, days: float = 30, topics=("Deposit", "Withdrawal"),
+                       api_key: str | None = None, chunk_blocks: int = 43200 * 1,
+                       max_pages: int = 20) -> list[dict]:
+    """Paginated explorer getLogs over the last `days`, decoded to standard event records.
+
+    Queries one topic0 at a time in chunks of `chunk_blocks` blocks to stay under explorer
+    result limits. Transfer decoding needs no extra filter; pass topics=("Transfer",).
+    """
+    api_key = api_key or os.environ.get("ETHERSCAN_API_KEY")
+    if not api_key:
+        raise RuntimeError("ETHERSCAN_API_KEY is not set; event logs need an explorer key")
+    if chain not in CHAINS:
+        raise ValueError(f"unsupported chain {chain}")
+    latest = fetch_latest_block(chain, api_key)
+    start = max(0, latest - int(days * BLOCKS_PER_DAY[chain]))
+    out: list[dict] = []
+    for topic_name in topics:
+        topic0 = EVENT_TOPICS[topic_name]
+        lo = start
+        while lo <= latest:
+            hi = min(latest, lo + chunk_blocks - 1)
+            for page in range(1, max_pages + 1):
+                params = {"chainid": CHAINS[chain], "module": "logs", "action": "getLogs",
+                          "address": address, "fromBlock": lo, "toBlock": hi,
+                          "topic0": topic0, "page": page, "offset": 1000, "apikey": api_key}
+                r = requests.get(ETHERSCAN_V2, params=params, timeout=TIMEOUT)
+                r.raise_for_status()
+                body = r.json()
+                if body.get("status") != "1":
+                    msg = str(body.get("message", "")) + str(body.get("result", ""))
+                    if "No records found" in msg:
+                        break
+                    raise RuntimeError(f"explorer error: {msg}")
+                rows = body["result"]
+                out.extend(rows)
+                time.sleep(0.25)  # respect explorer rate limits
+                if len(rows) < 1000:
+                    break
+            lo = hi + 1
+    return out

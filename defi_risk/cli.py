@@ -15,6 +15,8 @@ import argparse
 import json
 import sys
 
+import requests
+
 from . import contract_auditor, curve_modeler, db, flow_sustainability, launch_scanner
 
 
@@ -51,13 +53,42 @@ def cmd_audit(args) -> int:
     return 0
 
 
+def _events_from_explorer(args):
+    """Fetch and decode explorer logs for --address on --chain into the flow event shape."""
+    topics = tuple(t.strip() for t in args.events.split(",") if t.strip())
+    if args.holder and "Transfer" not in topics:
+        topics = ("Transfer",)
+    decoded_logs = contract_auditor.decode_logs(contract_auditor.fetch_decoded_logs(
+        args.address, args.chain, days=args.days, topics=topics, api_key=args.api_key))
+    price = args.price_usd
+    if price is None:
+        price = launch_scanner.fetch_price_usd(args.address, args.chain)
+        if price is None:
+            raise ValueError("no DEX price for this address; pass --price-usd")
+    mode = "holder" if args.holder else "contract"
+    return flow_sustainability.events_from_logs(decoded_logs, price_usd=price,
+                                                decimals=args.decimals, mode=mode,
+                                                holder=args.holder), price, len(decoded_logs)
+
+
 def cmd_flows(args) -> int:
+    if not args.csv and not args.chain:
+        print("analyze-flows needs --csv or --chain", file=sys.stderr)
+        return 2
     try:
-        res = flow_sustainability.analyse(args.csv, args.start_reserve, args.consecutive,
-                                          args.coverage_threshold)
-    except (ValueError, OSError) as e:
+        if args.chain:
+            events, price, n_logs = _events_from_explorer(args)
+            source = f"explorer {args.chain}, {n_logs} decoded logs, price {price:g} USD"
+            res = flow_sustainability.analyse_events(events, args.start_reserve,
+                                                     args.consecutive, args.coverage_threshold)
+        else:
+            source = f"csv {args.csv}"
+            res = flow_sustainability.analyse(args.csv, args.start_reserve, args.consecutive,
+                                              args.coverage_threshold)
+    except (ValueError, OSError, RuntimeError) as e:
         print(f"flow analysis failed: {e}", file=sys.stderr)
         return 2
+    res["source"] = source
     daily = res.pop("daily")
     conn = db.connect()
     rows = daily.reset_index().rename(columns={"index": "date"}).assign(
@@ -70,6 +101,7 @@ def cmd_flows(args) -> int:
     if args.json:
         _dump(res, True)
         return 0
+    print(f"Source            : {res['source']}")
     print(f"Days analysed     : {res['days']}")
     print(f"Total inflow/out  : {res['total_inflow']:,.0f} / {res['total_outflow']:,.0f} USD")
     print(f"Latest cumulative : {res['latest_cumulative_net']:,.0f} USD")
@@ -150,6 +182,35 @@ def cmd_pool(args) -> int:
     return 0
 
 
+def cmd_discover(args) -> int:
+    chains = tuple("sol" if c == "solana" else c for c in args.chains.split(","))
+    try:
+        res = launch_scanner.discover(args.min_lp_usd, args.min_lp_mcap, args.limit, chains)
+    except (requests.RequestException, ValueError) as e:
+        print(f"discovery failed: {e}", file=sys.stderr)
+        return 2
+    conn = db.connect()
+    ts = db.now()
+    for rec in res["qualified"]:
+        db.save_pool(conn, {**rec, "checked_at": ts})
+    if args.json:
+        _dump({"scanned": res["scanned"], "qualified": res["qualified"],
+               "rejected": res["rejected"]}, True)
+        return 0
+    print(f"Scanned {res['scanned']} tokens from DexScreener profiles + boosts "
+          f"({args.chains}); filters: LP >= {args.min_lp_usd:,.0f} USD, LP/MCap >= {args.min_lp_mcap}")
+    print(f"Qualified: {len(res['qualified'])} (saved to pool_metrics)")
+    for r in res["qualified"]:
+        print(f"  {r['chain']:5s} {r['token_address']}  LP {r['lp_usd']:>12,.0f}  "
+              f"MCap {r['market_cap_usd']:>14,.0f}  LP/MCap {r['lp_to_mcap_ratio']:.4f}  "
+              f"top10 {_fmt_pct(r['top10_holder_pct'])}")
+    if args.show_rejected:
+        print(f"Rejected: {len(res['rejected'])}")
+        for r in res["rejected"]:
+            print(f"  {r['chain']:5s} {r['token_address']}  {r['reason']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="defi_risk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -166,7 +227,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     f = sub.add_parser("analyze-flows", help="reserve sustainability from deposit/withdraw CSV")
     f.add_argument("--address", required=True, help="protocol address (DB key)")
-    f.add_argument("--csv", required=True)
+    f.add_argument("--csv", default=None, help="deposit/withdraw events CSV")
+    f.add_argument("--chain", choices=sorted(contract_auditor.CHAINS), default=None,
+                   help="decode explorer event logs instead of a CSV")
+    f.add_argument("--days", type=float, default=30, help="explorer window in days")
+    f.add_argument("--events", default="Deposit,Withdrawal",
+                   help="comma-separated: Deposit,Withdrawal,Transfer")
+    f.add_argument("--holder", default=None,
+                   help="holder address: Transfer in/out is the flow (token contract mode)")
+    f.add_argument("--decimals", type=int, default=18)
+    f.add_argument("--price-usd", type=float, default=None,
+                   help="USD price per token unit (default: DexScreener current price)")
+    f.add_argument("--api-key", default=None, help="defaults to $ETHERSCAN_API_KEY")
     f.add_argument("--start-reserve", type=float, default=None,
                    help="known reserve at the first day (enables coverage metrics)")
     f.add_argument("--consecutive", type=int, default=3)
@@ -185,6 +257,15 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--token", default=None, help="optional token address for the DB record")
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_curve)
+
+    d = sub.add_parser("discover", help="scan new DexScreener profiles/boosts on Base and Solana")
+    d.add_argument("--min-lp-usd", type=float, default=launch_scanner.DEFAULT_MIN_LP_USD)
+    d.add_argument("--min-lp-mcap", type=float, default=launch_scanner.DEFAULT_MIN_LP_MCAP)
+    d.add_argument("--limit", type=int, default=30, help="max tokens to scan per run")
+    d.add_argument("--chains", default="base,solana")
+    d.add_argument("--show-rejected", action="store_true")
+    d.add_argument("--json", action="store_true")
+    d.set_defaults(func=cmd_discover)
 
     q = sub.add_parser("check-pool", help="pool liquidity, holder concentration, LP lock, authority")
     q.add_argument("--token", required=True)

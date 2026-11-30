@@ -118,3 +118,50 @@ def analyse(path_or_df, start_reserve: float | None = None, consecutive: int = 3
         "alerts": al.to_dict("records"),
         "daily": daily,
     }
+
+
+def events_from_logs(decoded: list[dict], price_usd: float, decimals: int = 18,
+                     mode: str = "contract", holder: str | None = None) -> pd.DataFrame:
+    """Convert decoded explorer logs (contract_auditor.decode_logs) into the flow CSV shape.
+
+    mode="contract": the protocol emits Deposit (inflow) and Withdrawal (outflow) events.
+    mode="holder":   Transfer events for a holder address. Transfers into holder are inflows,
+                     transfers out are outflows. Requires holder.
+    amount_usd = amount_raw / 10**decimals * price_usd. price_usd is a single price, so the
+    USD series is only as accurate as that price. Use a historical price feed for long windows.
+    """
+    if price_usd <= 0:
+        raise ValueError("price_usd must be > 0")
+    if mode not in {"contract", "holder"}:
+        raise ValueError("mode must be 'contract' or 'holder'")
+    if mode == "holder" and not holder:
+        raise ValueError("holder address is required in holder mode")
+    rows = []
+    h = holder.lower() if holder else None
+    for d in decoded:
+        usd = d["amount_raw"] / 10 ** decimals * price_usd
+        if usd <= 0:
+            continue
+        ts = d["timestamp"]
+        if mode == "contract":
+            if d["kind"] == "Deposit":
+                rows.append((ts, "deposit", usd))
+            elif d["kind"] == "Withdrawal":
+                rows.append((ts, "withdraw", usd))
+        else:
+            if d["kind"] != "Transfer":
+                continue
+            if d["dst"] == h and d["src"] != h:
+                rows.append((ts, "deposit", usd))
+            elif d["src"] == h and d["dst"] != h:
+                rows.append((ts, "withdraw", usd))
+    df = pd.DataFrame(rows, columns=["timestamp", "direction", "amount_usd"])
+    return df
+
+
+def analyse_events(events: pd.DataFrame, start_reserve: float | None = None,
+                   consecutive: int = 3, coverage_threshold: float = 7.0) -> dict:
+    """analyse() for an event DataFrame already in the flow shape."""
+    if events.empty:
+        raise ValueError("no matching events in the window")
+    return analyse(events, start_reserve, consecutive, coverage_threshold)
