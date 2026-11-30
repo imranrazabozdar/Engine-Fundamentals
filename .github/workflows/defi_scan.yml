@@ -57,7 +57,7 @@ jobs:
         run: python -m defi_risk.cli shadow-summary
 
       - name: Scan Day-1 opportunities
-        run: python -m opportunity_radar.cli scan --min-score 60
+        run: python -m opportunity_radar.cli scan --min-score 45
 
       - name: Build PDF and email it
         env:

@@ -1448,3 +1448,11 @@ def test_shadow_default_security_returns_none_when_goplus_fails(monkeypatch):
         raise RuntimeError("goplus error 4029: too many requests")
     monkeypatch.setattr(shadow.ls, "goplus_security", fail)
     assert shadow.default_security("0xT", "base") is None
+
+
+def test_ascii_text_maps_typographic_punctuation():
+    from defi_risk import report_pdf
+    assert report_pdf.ascii_text("a—b–c") == "a-b-c"
+    assert report_pdf.ascii_text("“q” ‘x’") == "\"q\" 'x'"
+    assert report_pdf.ascii_text("wait…") == "wait..."
+    assert "?" not in report_pdf.ascii_text("—–“”‘’…")
