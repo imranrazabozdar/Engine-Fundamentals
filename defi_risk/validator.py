@@ -200,3 +200,18 @@ def format_scorecard(res: dict) -> str:
     lines.append(f"acceptance: recall >= {a['recall']:.2f}, precision >= {a['precision']:.2f}, "
                  f"FPR <= {a['fpr']:.2f}  ->  {'PASS' if res['passed'] else 'FAIL'}")
     return "\n".join(lines)
+
+
+def format_shadow_summary(m: dict) -> str:
+    def f(v, suffix="%"):
+        return "n/a" if v is None else f"{v:.1f}{suffix}"
+    return "\n".join([
+        "Shadow tracker summary",
+        f"  tracked pools       : {m['tracked_pools']}",
+        f"  followed / pending  : {m['followed_pools']} / {m['pending_pools']}",
+        f"  active (LP >= 50%)  : {f(m['active_pct'])}",
+        f"  rugged / drained    : {f(m['rugged_pct'])}",
+        f"  median price return : {f(m['median_return_pct'])}",
+        f"  mean price return   : {f(m['mean_return_pct'])}",
+        f"  honeypot/tax flips  : {m['flip_pools']} pool(s)",
+    ])

@@ -42,7 +42,7 @@ FUNCTION_RE = re.compile(r"\bfunction\s+(\w+)\s*\(")
 ONLY_OWNER_RE = re.compile(r"\bonly(Owner|Admin|Role)\b")
 COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
-WEIGHTS = {"mutable_fees": 15, "pause_switch": 12, "address_restrictions": 15,
+WEIGHTS = {"mutable_fees": 15, "pause_switch": 15, "address_restrictions": 15,
            "transaction_limits": 8, "upgradeable_proxy": 20, "admin_vault_sweep": 20}
 
 
@@ -62,6 +62,25 @@ def classify_yield(src: str) -> str:
     return "none_detected"
 
 
+FUNCTION_BODY_RE = re.compile(r"\bfunction\s+(\w+)\s*\(([^)]*)\)([^{;]*)\{([^{}]*)\}")
+FEE_SETTER_RE = re.compile(r"^(setFee|setTax|setBuyTax|setSellTax|setTransferFee|updateFee)")
+# A fee setter is bounded when a require/revert check compares its input against a cap:
+# a numeric literal or a MAX/CAP/LIMIT identifier.
+BOUND_CHECK_RE = re.compile(
+    r"(require\s*\(|if\s*\()[^;)]*?(<=|<|>=|>)\s*(\d[\d_]*|\w*(?:MAX|CAP|LIMIT)\w*)", re.IGNORECASE)
+
+
+def bounded_fee_setters(src: str) -> tuple[list[str], list[str]]:
+    """Return (bounded, unbounded) fee-setter names. Bounded means the body enforces a cap."""
+    bounded, unbounded = [], []
+    for m in FUNCTION_BODY_RE.finditer(src):
+        name, body = m.group(1), m.group(4)
+        if not FEE_SETTER_RE.match(name):
+            continue
+        (bounded if BOUND_CHECK_RE.search(body) else unbounded).append(name)
+    return sorted(set(bounded)), sorted(set(unbounded))
+
+
 def find_admin_privileges(src: str, abi_names: list[str] | None = None) -> dict:
     fns = set(FUNCTION_RE.findall(src)) | set(abi_names or [])
     found = {}
@@ -69,6 +88,16 @@ def find_admin_privileges(src: str, abi_names: list[str] | None = None) -> dict:
         hits = sorted({m for m in re.findall(pat, src)} | {f for f in fns if re.search(pat, f)})
         if hits:
             found[cat] = hits
+    # Fee controls: only unbounded setters count as an unrestricted fee trap.
+    bounded, unbounded = bounded_fee_setters(src)
+    if "mutable_fees" in found:
+        fee_hits = [f for f in found["mutable_fees"] if f in unbounded or f not in bounded]
+        if fee_hits:
+            found["mutable_fees"] = sorted(fee_hits)
+        else:
+            del found["mutable_fees"]
+    if bounded:
+        found["bounded_fee_setters"] = bounded
     owner_gated = len(ONLY_OWNER_RE.findall(src))
     if owner_gated:
         found["owner_gated_functions"] = owner_gated

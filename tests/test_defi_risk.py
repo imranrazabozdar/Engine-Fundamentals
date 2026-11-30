@@ -893,15 +893,15 @@ def test_benchmark_counts_are_consistent_and_cover_every_family():
     assert all(m["tp"] + m["fn"] > 0 and m["tn"] + m["fp"] > 0 for m in res["families"].values())
 
 
-def test_benchmark_known_misses_are_reported_not_hidden():
+def test_benchmark_known_errors_are_reported_not_hidden():
     from defi_risk import validator as v
     res = v.run_benchmark()
     bad = res["cases"][res["cases"]["label"] != res["cases"]["predicted"]]
-    names = set(bad["case"])
-    # documented limitations: pause-only lock is under the threshold; capped fee is flagged
-    assert {"pause_locks_transfers", "capped_fee_control"} <= names
-    assert "CONTRACT" not in v.format_scorecard(res)  # scorecard prints lower-case families
-    assert "missed trap" in v.format_scorecard(res)
+    # After tuning: the pause-only trap is caught, the capped fee is not flagged, and the
+    # OpenZeppelin-style pausable token is a known false alarm (pause weight is now 15).
+    assert set(bad["case"]) == {"openzeppelin_pausable"}
+    assert "missed trap" not in v.format_scorecard(res)
+    assert "false alarm" in v.format_scorecard(res)
 
 
 # --- shadow tracker -----------------------------------------------------------------------
@@ -981,3 +981,250 @@ def test_cli_parser_builds_and_every_subcommand_has_a_handler():
             "check-pool": ["--token", "T", "--chain", "base"],
         }.get(name, []))
         assert callable(ns.func), name
+
+
+# --- contract rule tuning ---------------------------------------------------------------
+PAUSE_TRANSFER_TRAP = """
+contract LockToken { bool paused; address owner;
+  function pause() external onlyOwner { paused = true; }
+  function _transfer(address a, address b, uint256 v) internal { require(!paused); }
+  modifier onlyOwner() { require(msg.sender == owner); _; } }"""
+
+
+def test_pause_only_trap_crosses_alert_threshold():
+    from defi_risk import validator as v
+    rep = ca.analyse_source(PAUSE_TRANSFER_TRAP)
+    assert "pause_switch" in rep["admin_privileges"]
+    assert rep["risk_score"] >= v.CONTRACT_THRESHOLD
+    assert ca.WEIGHTS["pause_switch"] >= 15
+
+
+def test_bounded_fee_setter_is_not_flagged():
+    src = """contract C { uint256 public constant MAX_FEE = 500; uint256 fee; address owner;
+      function setFee(uint256 f) external onlyOwner { require(f <= MAX_FEE); fee = f; }
+      function setTax(uint256 t) external onlyOwner { require(t <= 1000); tax = t; } }"""
+    bounded, unbounded = ca.bounded_fee_setters(src)
+    assert set(bounded) == {"setFee", "setTax"} and unbounded == []
+    rep = ca.analyse_source(src)
+    assert "mutable_fees" not in rep["admin_privileges"]
+    assert rep["admin_privileges"]["bounded_fee_setters"] == ["setFee", "setTax"]
+    assert rep["risk_score"] < 15
+
+
+def test_unbounded_fee_setter_is_still_flagged_alongside_bounded_one():
+    src = """contract C { function setFee(uint256 f) external onlyOwner { require(f <= MAX_FEE); }
+      function setBuyTax(uint256 t) external onlyOwner { buyTax = t; } }"""
+    rep = ca.analyse_source(src)
+    assert rep["admin_privileges"]["mutable_fees"] == ["setBuyTax"]
+    assert rep["admin_privileges"]["bounded_fee_setters"] == ["setFee"]
+
+
+def test_revert_style_cap_counts_as_bound():
+    src = """contract C { function setFee(uint256 f) external onlyOwner {
+      if (f > 300) revert TooHigh(); fee = f; } }"""
+    assert ca.bounded_fee_setters(src)[0] == ["setFee"]
+
+
+# --- shadow summary metrics ------------------------------------------------------------
+def test_shadow_summary_metrics_math(tmp_path):
+    from defi_risk import db, shadow, validator
+    conn = db.connect(tmp_path / "sum.db")
+    # four tracked pools with one followup each
+    specs = [  # token, entry price, latest price, lp retention, honeypot flip, tax flip
+        ("0xA", 1.0, 2.0, 120.0, 0, 0),    # +100%, active, no flip
+        ("0xB", 1.0, 0.5, 60.0, 0, 1),     # -50%, active, tax flip
+        ("0xC", 1.0, 0.1, 5.0, 1, 0),      # -90%, rugged (LP < 20 and honeypot flip)
+        ("0xD", 2.0, 2.2, 100.0, 0, 0),    # +10%, active, no flip
+    ]
+    for i, (tok, p0, p1, lp, hp, tax) in enumerate(specs):
+        conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, observed_at,"
+                     " price_usd, lp_usd, is_honeypot, sell_tax_pct) VALUES (?,?,?,?,?,?,?,?)",
+                     (tok, "base", "entry", 1, p0, 100_000.0, 0, 2.0))
+        eid = conn.execute("SELECT id FROM shadow_observations WHERE token_address=? AND kind='entry'",
+                           (tok,)).fetchone()[0]
+        conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, ref_id, observed_at,"
+                     " price_usd, lp_usd, price_change_pct, lp_retention_pct, tax_changed,"
+                     " honeypot_changed) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                     (tok, "base", "followup", eid, 2, p1, 100_000.0 * lp / 100,
+                      (p1 / p0 - 1) * 100, lp, tax, hp))
+    conn.commit()
+    m = shadow.summary_metrics(conn)
+    assert m["tracked_pools"] == 4
+    assert m["followed_pools"] == 4
+    assert m["active_pct"] == pytest.approx(75.0)          # B, A, D have LP >= 50%
+    assert m["rugged_pct"] == pytest.approx(25.0)          # C only
+    assert m["median_return_pct"] == pytest.approx(-20.0)  # median of [100, -50, -90, 10]
+    assert m["mean_return_pct"] == pytest.approx((100 - 50 - 90 + 10) / 4)
+    assert m["flip_pools"] == 2                            # B (tax) and C (honeypot)
+    text = validator.format_shadow_summary(m)
+    assert "tracked pools" in text and "active" in text
+
+
+def test_shadow_summary_empty_and_pending(tmp_path):
+    from defi_risk import db, shadow
+    conn = db.connect(tmp_path / "empty2.db")
+    m = shadow.summary_metrics(conn)
+    assert m["tracked_pools"] == 0 and m["active_pct"] is None and m["median_return_pct"] is None
+    conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, observed_at)"
+                 " VALUES ('0xP','base','entry',1)")
+    conn.commit()
+    m = shadow.summary_metrics(conn)
+    assert m["tracked_pools"] == 1 and m["followed_pools"] == 0 and m["active_pct"] is None
+
+
+# --- email notifier (SMTP mocked) ---------------------------------------------------------
+SENTINEL_USER = "sentinel-sender.8c1f@example.invalid"
+SENTINEL_TO = "sentinel-recipient.9d2e@example.invalid"
+SENTINEL_PASS = "sentinel-app-pw-7f3a"
+
+
+def _smtp_env(monkeypatch):
+    monkeypatch.setenv("SMTP_USER", SENTINEL_USER)
+    monkeypatch.setenv("SMTP_APP_PASSWORD", SENTINEL_PASS)
+    monkeypatch.setenv("ALERT_EMAIL_TO", SENTINEL_TO)
+
+
+class _FakeSMTP:
+    instances = []
+    fail_with = None
+
+    def __init__(self, host, port, context=None, timeout=None):
+        self.host, self.port = host, port
+        self.logins, self.sent = [], []
+        _FakeSMTP.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def login(self, user, pwd):
+        if _FakeSMTP.fail_with:
+            raise _FakeSMTP.fail_with
+        self.logins.append((user, pwd))
+
+    def send_message(self, msg):
+        self.sent.append(msg)
+
+
+@pytest.fixture
+def fake_smtp(monkeypatch):
+    from defi_risk import emailer
+    _FakeSMTP.instances = []
+    _FakeSMTP.fail_with = None
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", _FakeSMTP)
+    return emailer
+
+
+def test_email_sent_over_ssl_and_status_is_generic(monkeypatch, fake_smtp, capsys):
+    _smtp_env(monkeypatch)
+    status = fake_smtp.send_summary_if_due("DeFi scan", ["Qualified: 2"], due=True)
+    out, err = capsys.readouterr()
+    assert status == "Email alert sent"
+    srv = _FakeSMTP.instances[0]
+    assert (srv.host, srv.port) == ("smtp.gmail.com", 465)
+    assert srv.logins == [(SENTINEL_USER, SENTINEL_PASS)]
+    msg = srv.sent[0]
+    assert msg["To"] == SENTINEL_TO and msg["From"] == SENTINEL_USER
+    # no address or password in anything printed
+    for secret in (SENTINEL_USER, SENTINEL_TO, SENTINEL_PASS):
+        assert secret not in out and secret not in err
+    assert out.strip() == "Email alert sent"
+
+
+def test_email_failure_logs_only_exception_class(monkeypatch, fake_smtp, capsys):
+    import smtplib
+    _smtp_env(monkeypatch)
+    _FakeSMTP.fail_with = smtplib.SMTPAuthenticationError(
+        535, f"Bad credentials for {SENTINEL_USER} {SENTINEL_PASS}".encode())
+    status = fake_smtp.send_summary_if_due("DeFi scan", ["x"], due=True)
+    out, err = capsys.readouterr()
+    assert status == "Email failed (SMTPAuthenticationError)"
+    assert SENTINEL_USER not in out + err and SENTINEL_PASS not in out + err
+
+
+def test_email_skipped_when_unconfigured(monkeypatch, fake_smtp, capsys):
+    for k in ("SMTP_USER", "SMTP_APP_PASSWORD", "ALERT_EMAIL_TO"):
+        monkeypatch.delenv(k, raising=False)
+    status = fake_smtp.send_summary_if_due("DeFi scan", ["x"], due=True)
+    out, _ = capsys.readouterr()
+    assert status == "Email skipped (SMTP not configured)"
+    assert _FakeSMTP.instances == []  # no connection attempted
+    assert "@" not in out
+
+
+def test_email_not_due_sends_nothing(monkeypatch, fake_smtp, capsys):
+    _smtp_env(monkeypatch)
+    status = fake_smtp.send_summary_if_due("DeFi scan", ["x"], due=False)
+    assert status == "Email not due (no alert conditions)"
+    assert _FakeSMTP.instances == []
+
+
+def test_attachment_is_pdf_and_named(monkeypatch, tmp_path):
+    from defi_risk import emailer
+    _smtp_env(monkeypatch)
+    pdf = tmp_path / "defi_risk_report.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    msg = emailer.build_message(emailer.smtp_config(), "s", ["l"], pdf)
+    parts = [p for p in msg.iter_attachments()]
+    assert len(parts) == 1
+    assert parts[0].get_content_type() == "application/pdf"
+    assert parts[0].get_filename() == "defi_risk_report.pdf"
+
+
+def test_smtp_config_requires_all_three(monkeypatch):
+    from defi_risk import emailer
+    _smtp_env(monkeypatch)
+    monkeypatch.setenv("ALERT_EMAIL_TO", "   ")
+    assert emailer.smtp_config() is None
+
+
+# --- PDF output ----------------------------------------------------------------------------
+def _pdf_pages(data: bytes) -> int:
+    import re
+    return len(re.findall(rb"/Type\s*/Page(?!s)\b", data))
+
+
+def test_pdf_has_header_and_nonempty_pages(tmp_path):
+    from defi_risk import db, report_pdf
+    conn = _seeded_db(tmp_path)
+    _pool(conn, "0xPDFTOKEN", lp=40_000, mcap=400_000)
+    data = report_pdf.build_pdf_bytes(conn, generated_at=0)
+    assert data.startswith(b"%PDF-")
+    assert data.rstrip().endswith(b"%%EOF")
+    assert _pdf_pages(data) >= 1
+    out = report_pdf.build_pdf(conn, tmp_path / "nested" / "r.pdf")
+    assert out.read_bytes()[:5] == b"%PDF-" and out.stat().st_size > 1000
+
+
+def test_pdf_renders_empty_database(tmp_path):
+    from defi_risk import db, report_pdf
+    conn = db.connect(tmp_path / "empty3.db")
+    data = report_pdf.build_pdf_bytes(conn)
+    assert data.startswith(b"%PDF-") and _pdf_pages(data) >= 1
+
+
+def test_pdf_text_is_ascii_safe():
+    from defi_risk import report_pdf
+    assert report_pdf.ascii_text("café ☃") == "caf? ?"
+    assert report_pdf.ascii_text("x" * 200, 20).endswith("...")
+    assert len(report_pdf.ascii_text("x" * 200, 20)) == 20
+
+
+def test_shadow_alerts_flag_rugs_and_flips(tmp_path):
+    from defi_risk import db, report_pdf
+    conn = db.connect(tmp_path / "al.db")
+    for tok, lp, hp, tax in [("0xR", 5.0, 0, 0), ("0xT", 90.0, 0, 1), ("0xOK", 95.0, 0, 0)]:
+        conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, observed_at,"
+                     " price_usd, lp_usd) VALUES (?,?,?,?,?,?)", (tok, "base", "entry", 1, 1.0, 1000.0))
+        eid = conn.execute("SELECT id FROM shadow_observations WHERE token_address=?",
+                           (tok,)).fetchone()[0]
+        conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, ref_id, observed_at,"
+                     " price_usd, lp_retention_pct, tax_changed, honeypot_changed, price_change_pct)"
+                     " VALUES (?,?,?,?,?,?,?,?,?,?)", (tok, "base", "followup", eid, 2, 1.0, lp,
+                                                       tax, hp, 0.0))
+    conn.commit()
+    alerts = {a["token_address"]: a for a in report_pdf.shadow_alerts(conn)}
+    assert set(alerts) == {"0xR", "0xT"}
+    assert alerts["0xR"]["rugged"] is True and alerts["0xT"]["flipped"] is True

@@ -208,8 +208,21 @@ def cmd_discover(args) -> int:
         return 2
     conn = db.connect()
     ts = db.now()
+    known = {(r[0], r[1]) for r in conn.execute("SELECT token_address, chain FROM pool_metrics")}
+    net_new = [r for r in res["qualified"] if (r["token_address"], r["chain"]) not in known]
     for rec in res["qualified"]:
         db.save_pool(conn, {**rec, "checked_at": ts})
+    if args.email or args.always_email:
+        from . import emailer, report_pdf
+        out = report_pdf.build_pdf(conn, ROOT_DATA / "defi_risk_report.pdf")
+        lines = [f"Scanned: {res['scanned']} tokens",
+                 f"Qualified: {len(res['qualified'])} (net new: {len(net_new)})",
+                 "Net-new qualifying tokens:"]
+        lines += [f"  {r['chain']} {r['token_address']}" for r in net_new[:20]] or ["  none"]
+        emailer.send_summary_if_due(
+            subject=f"DeFi scan: {len(net_new)} net-new safe pool(s)",
+            lines=lines, attachment=out,
+            due=args.always_email or len(net_new) > 0)
     if args.json:
         _dump({"scanned": res["scanned"], "qualified": res["qualified"],
                "rejected": res["rejected"], "tally": res["tally"],
@@ -287,6 +300,36 @@ def cmd_shadow(args) -> int:
     return 0
 
 
+def cmd_shadow_summary(args) -> int:
+    from . import shadow, validator
+    m = shadow.summary_metrics(db.connect())
+    if args.json:
+        _dump(m, True)
+        return 0
+    print(validator.format_shadow_summary(m))
+    return 0
+
+
+def cmd_build_pdf(args) -> int:
+    from . import emailer, report_pdf
+    conn = db.connect()
+    out = report_pdf.build_pdf(conn, args.out)
+    size = out.stat().st_size
+    print(f"Wrote {out} ({size:,} bytes)")
+    stats = report_pdf.snapshot_stats(conn)
+    print(f"  pools {stats['pools_total']} (qualifying {stats['pools_qualifying']})  "
+          f"audits {stats['audits']}  shadow alerts {len(stats['alerts'])}")
+    if args.email or args.always_email:
+        emailer.send_summary_if_due(
+            subject="DeFi risk report",
+            lines=[f"Qualifying pools: {stats['pools_qualifying']}",
+                   f"Shadow alerts: {len(stats['alerts'])}",
+                   f"Contract audits: {stats['audits']}"],
+            attachment=out,
+            due=args.always_email or len(stats["alerts"]) > 0)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="defi_risk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -345,6 +388,16 @@ def build_parser() -> argparse.ArgumentParser:
     sh.add_argument("--json", action="store_true")
     sh.set_defaults(func=cmd_shadow)
 
+    ss = sub.add_parser("shadow-summary", help="forward efficacy metrics from shadow tracking")
+    ss.add_argument("--json", action="store_true")
+    ss.set_defaults(func=cmd_shadow_summary)
+
+    pdf = sub.add_parser("build-pdf", help="write a multi-section PDF report")
+    pdf.add_argument("--out", default=str(ROOT_DATA / "defi_risk_report.pdf"))
+    pdf.add_argument("--email", action="store_true", help="email when shadow alerts trigger")
+    pdf.add_argument("--always-email", action="store_true", help="email on every run")
+    pdf.set_defaults(func=cmd_build_pdf)
+
     rp = sub.add_parser("build-report", help="write a self-contained HTML dashboard")
     rp.add_argument("--out", default=str(ROOT_DATA / "defi_risk_report.html"))
     rp.set_defaults(func=cmd_report)
@@ -355,6 +408,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--limit", type=int, default=30, help="max tokens to scan per run")
     d.add_argument("--chains", default="base,solana")
     d.add_argument("--show-rejected", action="store_true")
+    d.add_argument("--email", action="store_true",
+                   help="email a summary and the PDF when net-new safe pools qualify")
+    d.add_argument("--always-email", action="store_true", help="email on every run")
     d.add_argument("--safe-only", action="store_true",
                    help="reject honeypots and sell tax above 10 percent (GoPlus)")
     d.add_argument("--json", action="store_true")

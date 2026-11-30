@@ -4,3 +4,6 @@ data/
 .venv/
 .env
 .env.*
+*.db
+data/*.db
+data/*.pdf

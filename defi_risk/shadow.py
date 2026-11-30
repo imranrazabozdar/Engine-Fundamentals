@@ -139,3 +139,60 @@ def summary(conn) -> list[dict]:
                         "SELECT COUNT(*) FROM shadow_observations WHERE kind='followup' AND ref_id=?",
                         (e["id"],)).fetchone()[0]})
     return out
+
+
+def summary_metrics(conn: sqlite3.Connection, active_lp_pct: float = 50.0,
+                    rug_lp_pct: float = 20.0) -> dict:
+    """Forward efficacy metrics over all tracked pools.
+
+    Definitions (per tracked pool, using its latest followup):
+      active      LP retention >= active_lp_pct (default 50%)
+      rugged      LP retention < rug_lp_pct (default 20%) or a honeypot flip
+      return      price change % since entry
+      flip        any followup recorded a honeypot or tax flip
+    Percentages use followed pools as the denominator. Pools with no followup are pending.
+    """
+    entries = _entry_rows(conn)
+    latest = []
+    flip_pools = 0
+    for e in entries:
+        last = conn.execute(
+            "SELECT * FROM shadow_observations WHERE kind='followup' AND ref_id=? "
+            "ORDER BY id DESC LIMIT 1", (e["id"],)).fetchone()
+        any_flip = conn.execute(
+            "SELECT COUNT(*) FROM shadow_observations WHERE kind='followup' AND ref_id=?"
+            " AND (honeypot_changed=1 OR tax_changed=1)", (e["id"],)).fetchone()[0]
+        flip_pools += 1 if any_flip else 0
+        if last is not None:
+            latest.append(dict(last))
+    followed = len(latest)
+    rets = [r["price_change_pct"] for r in latest if r["price_change_pct"] is not None]
+    active = [r for r in latest if r["lp_retention_pct"] is not None
+              and r["lp_retention_pct"] >= active_lp_pct]
+    rugged = [r for r in latest if (r["lp_retention_pct"] is not None
+                                    and r["lp_retention_pct"] < rug_lp_pct)
+              or r["honeypot_changed"] == 1]
+
+    def pct(n):
+        return None if followed == 0 else n / followed * 100
+
+    return {
+        "tracked_pools": len(entries),
+        "followed_pools": followed,
+        "pending_pools": len(entries) - followed,
+        "active_pct": pct(len(active)),
+        "rugged_pct": pct(len(rugged)),
+        "median_return_pct": _median(rets),
+        "mean_return_pct": (sum(rets) / len(rets)) if rets else None,
+        "return_samples": len(rets),
+        "flip_pools": flip_pools,
+    }
+
+
+def _median(xs: list[float]) -> float | None:
+    if not xs:
+        return None
+    ys = sorted(xs)
+    n = len(ys)
+    mid = n // 2
+    return ys[mid] if n % 2 else (ys[mid - 1] + ys[mid]) / 2
