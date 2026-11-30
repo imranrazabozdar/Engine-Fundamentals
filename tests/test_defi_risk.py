@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pandas as pd
+import requests
 import pytest
 
 from defi_risk import contract_auditor as ca
@@ -435,3 +436,280 @@ def test_repo_env_is_gitignored():
     root = Path(__file__).resolve().parents[1]
     gi = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert ".env" in [line.strip() for line in gi]
+
+
+# --- GoPlus parsing ---------------------------------------------------------------
+class _FakeResp:
+    def __init__(self, payload, status=200):
+        self._p = payload
+        self.status_code = status
+
+    def json(self):
+        return self._p
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code))
+
+
+def test_parse_goplus_evm_converts_fractions_and_flags():
+    entry = {"is_honeypot": "1", "buy_tax": "0.05", "sell_tax": "0.12", "is_mintable": "0",
+             "is_proxy": "1", "lp_holders": [{"percent": "0.6", "is_locked": 1},
+                                             {"percent": "0.4", "is_locked": 0}]}
+    out = ls.parse_goplus_evm(entry)
+    assert out["is_honeypot"] == 1 and out["is_mintable"] == 0 and out["is_proxy"] == 1
+    assert out["buy_tax_pct"] == pytest.approx(5.0)
+    assert out["sell_tax_pct"] == pytest.approx(12.0)
+    assert out["lp_locked_pct"] == pytest.approx(60.0)
+
+
+def test_parse_goplus_missing_fields_are_unknown_not_zero():
+    out = ls.parse_goplus_evm({})
+    assert out["is_honeypot"] is None and out["sell_tax_pct"] is None and out["lp_locked_pct"] is None
+
+
+def test_parse_goplus_solana_mintable_status():
+    out = ls.parse_goplus_solana({"mintable": {"status": "1"}, "lp_holders": []})
+    assert out["is_mintable"] == 1
+    assert out["is_honeypot"] is None and out["sell_tax_pct"] is None
+
+
+def test_goplus_security_public_request_and_parse(monkeypatch):
+    monkeypatch.delenv("GOPLUS_APP_KEY", raising=False)
+    monkeypatch.delenv("GOPLUS_APP_SECRET", raising=False)
+    seen = {}
+
+    def fake_get(url, headers=None, timeout=None):
+        seen["url"], seen["headers"] = url, headers
+        return _FakeResp({"code": 1, "result": {"0xtok": {"is_honeypot": "0", "sell_tax": "0.02"}}})
+
+    monkeypatch.setattr(ls.requests, "get", fake_get)
+    out = ls.goplus_security("0xTok", "base")
+    assert "token_security/8453" in seen["url"] and "contract_addresses=0xTok" in seen["url"]
+    assert seen["headers"] == {}
+    assert out["is_honeypot"] == 0 and out["sell_tax_pct"] == pytest.approx(2.0)
+
+
+def test_goplus_security_solana_endpoint(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ls.requests, "get", lambda url, **kw: seen.setdefault("u", url) and
+                        _FakeResp({"code": 1, "result": {"M": {"mintable": {"status": "0"}}}}))
+    out = ls.goplus_security("M", "sol")
+    assert seen["u"].endswith("/solana/token_security?contract_addresses=M")
+    assert out["is_mintable"] == 0
+
+
+def test_goplus_error_code_and_missing_entry(monkeypatch):
+    monkeypatch.setattr(ls.requests, "get", lambda url, **kw: _FakeResp({"code": 4029, "message": "rate"}))
+    with pytest.raises(RuntimeError):
+        ls.goplus_security("0xT", "eth")
+    monkeypatch.setattr(ls.requests, "get", lambda url, **kw: _FakeResp({"code": 1, "result": {}}))
+    assert ls.goplus_security("0xT", "eth") is None
+
+
+def test_goplus_unsupported_chain():
+    with pytest.raises(ValueError):
+        ls.goplus_security("0xT", "polygon")
+
+
+def test_safe_only_rule():
+    assert ls.passes_safe({"sell_tax_pct": 10.0})[0] is True   # boundary: not greater than 10
+    assert ls.passes_safe({"sell_tax_pct": 10.5})[0] is False
+    assert ls.passes_safe({"is_honeypot": 1, "sell_tax_pct": 0})[0] is False
+    assert ls.passes_safe({})[0] is True                       # unknown does not reject
+
+
+def test_discover_safe_only_rejects_flagged_tokens():
+    feeds = [{"chainId": "base", "tokenAddress": "0xgood"}, {"chainId": "base", "tokenAddress": "0xhp"}]
+    base = {"lp_usd": 50_000, "lp_to_mcap_ratio": 0.2, "chain": "base"}
+    recs = {"0xgood": {**base, "token_address": "0xgood", "sell_tax_pct": 1.0, "is_honeypot": 0},
+            "0xhp": {**base, "token_address": "0xhp", "sell_tax_pct": 2.0, "is_honeypot": 1}}
+    res = ls.discover(profiles=feeds, boosts=[], scan=lambda t, c: recs[t], safe_only=True)
+    assert [r["token_address"] for r in res["qualified"]] == ["0xgood"]
+    res_all = ls.discover(profiles=feeds, boosts=[], scan=lambda t, c: recs[t], safe_only=False)
+    assert len(res_all["qualified"]) == 2
+
+
+# --- JSON-RPC log chunking ---------------------------------------------------------
+def _fake_rpc(latest=100_000, max_span=None, log_every=None):
+    calls = []
+
+    def call(url, method, params):
+        if method == "eth_blockNumber":
+            return hex(latest)
+        if method == "eth_getBlockByNumber":
+            return {"timestamp": hex(1_700_000_000 + int(params[0], 16))}
+        if method == "eth_getLogs":
+            f = params[0]
+            lo, hi = int(f["fromBlock"], 16), int(f["toBlock"], 16)
+            calls.append((lo, hi, f["topics"][0]))
+            if max_span is not None and hi - lo + 1 > max_span:
+                raise RuntimeError("rpc eth_getLogs: block range too large")
+            out = []
+            if log_every:
+                for bn in range(lo, hi + 1):
+                    if bn % log_every == 0:
+                        out.append({"topics": [f["topics"][0], "0x" + "0" * 24 + "ab" * 20],
+                                    "data": "0x" + format(10**18, "064x"),
+                                    "blockNumber": hex(bn), "transactionHash": "0x1"})
+            return out
+        raise AssertionError(method)
+
+    return call, calls
+
+
+def test_fetch_logs_rpc_covers_range_without_gaps():
+    call, calls = _fake_rpc(latest=100_000)
+    ca.fetch_logs_rpc("0xprot", "base", days=0.1, topics=("Deposit",), rpc_url="http://x",
+                      chunk_blocks=100, call=call)
+    spans = sorted((lo, hi) for lo, hi, _ in calls)
+    assert spans[0][0] == 100_000 - int(0.1 * 43200)
+    assert spans[-1][1] == 100_000
+    for (a_lo, a_hi), (b_lo, b_hi) in zip(spans, spans[1:]):
+        assert b_lo == a_hi + 1          # contiguous, no overlap
+    assert all(hi - lo + 1 <= 100 for lo, hi in spans)
+
+
+def test_fetch_logs_rpc_halves_ranges_on_range_error_and_finishes():
+    call, calls = _fake_rpc(latest=10_000, max_span=200)
+    logs = ca.fetch_logs_rpc("0xprot", "eth", days=0.05, topics=("Withdrawal",),
+                             rpc_url="http://x", chunk_blocks=2000, call=call)
+    ok = [(lo, hi) for lo, hi, _ in calls]
+    assert max(hi - lo + 1 for lo, hi in ok) <= 2000
+    assert logs == []  # no matching events in this fake chain
+    assert any(hi - lo + 1 <= 200 for lo, hi in ok)
+
+
+def test_fetch_logs_rpc_attaches_block_timestamps_and_decodes():
+    call, _ = _fake_rpc(latest=5_000, log_every=500)
+    raw = ca.fetch_logs_rpc("0xprot", "bsc", days=0.02, topics=("Deposit",),
+                            rpc_url="http://x", chunk_blocks=10_000, call=call)
+    assert raw, "expected some synthetic deposits"
+    decoded = ca.decode_logs(raw)
+    assert all(d["kind"] == "Deposit" for d in decoded)
+    assert all(d["timestamp"] >= 1_700_000_000 for d in decoded)
+
+
+def test_rpc_url_precedence(monkeypatch):
+    monkeypatch.delenv("BASE_RPC_URL", raising=False)
+    assert ca.rpc_url_for("base") == ca.PUBLIC_RPC["base"]
+    monkeypatch.setenv("BASE_RPC_URL", "https://my-base.example")
+    assert ca.rpc_url_for("base") == "https://my-base.example"
+    assert ca.rpc_url_for("base", "https://override") == "https://override"
+
+
+def test_fetch_logs_falls_back_to_rpc_on_plan_restriction(monkeypatch):
+    def restricted(*a, **kw):
+        raise ca.PlanRestricted("Free API access is not supported for this chain")
+    monkeypatch.setattr(ca, "fetch_decoded_logs", restricted)
+    call, _ = _fake_rpc(latest=1000)
+    raw, used = ca.fetch_logs("0xprot", "base", days=0.01, topics=("Deposit",),
+                              api_key="k", call=call)
+    assert used == "rpc (plan restricted)" and raw == []
+
+
+def test_fetch_logs_no_key_uses_rpc(monkeypatch):
+    monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
+    call, _ = _fake_rpc(latest=1000)
+    _, used = ca.fetch_logs("0xprot", "eth", days=0.01, topics=("Deposit",), call=call)
+    assert used == "rpc (no key)"
+
+
+def test_fetch_logs_explorer_only_raises_without_key(monkeypatch):
+    monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        ca.fetch_logs("0xprot", "eth", source="explorer")
+
+
+def test_restriction_detection():
+    assert ca.is_plan_restriction("Free API access is not supported for this chain")
+    assert not ca.is_plan_restriction("Invalid address format")
+
+
+# --- DB migration and round-trip -----------------------------------------------------
+def test_pool_migration_adds_columns_and_keeps_rows(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE pool_metrics (token_address TEXT NOT NULL, chain TEXT NOT NULL, "
+              "pool_type TEXT, lp_usd REAL, market_cap_usd REAL, lp_to_mcap_ratio REAL, "
+              "top10_holder_pct REAL, initial_block_cluster_pct REAL, sellable_verified INTEGER, "
+              "checked_at INTEGER NOT NULL, PRIMARY KEY (token_address, chain, checked_at))")
+    c.execute("INSERT INTO pool_metrics VALUES ('0xold','base','uni',1000,2000,0.5,NULL,NULL,NULL,1)")
+    c.commit()
+    c.close()
+    from defi_risk import db
+    conn = db.connect(path)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pool_metrics)")}
+    assert {"is_honeypot", "buy_tax_pct", "sell_tax_pct", "is_mintable", "is_proxy",
+            "lp_locked_pct"} <= cols
+    assert conn.execute("SELECT lp_usd FROM pool_metrics").fetchone()[0] == 1000
+    assert db.migrate(conn) == []  # idempotent
+
+
+def test_save_pool_round_trips_goplus_fields(tmp_path):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "p.db")
+    db.save_pool(conn, {"token_address": "0xT", "chain": "base", "lp_usd": 20_000,
+                        "lp_to_mcap_ratio": 0.1, "is_honeypot": 0, "sell_tax_pct": 3.5,
+                        "buy_tax_pct": 1.0, "is_mintable": 1, "is_proxy": None,
+                        "lp_locked_pct": 80.0, "checked_at": 5})
+    row = conn.execute("SELECT * FROM pool_metrics WHERE token_address='0xT'").fetchone()
+    assert row["is_honeypot"] == 0 and row["sell_tax_pct"] == 3.5
+    assert row["is_mintable"] == 1 and row["is_proxy"] is None and row["lp_locked_pct"] == 80.0
+
+
+# --- HTML report -----------------------------------------------------------------
+def _seeded_db(tmp_path):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "r.db")
+    db.save_audit(conn, {"address": "0xA", "chain": "eth", "name": "<script>alert(1)</script>",
+                         "is_verified": True, "yield_mechanism": "none_detected", "risk_score": 5,
+                         "admin_privileges": {}, "audited_at": 1})
+    db.save_audit(conn, {"address": "0xB", "chain": "bsc", "name": "Yielder", "is_verified": False,
+                         "yield_mechanism": "unbacked_internal_balance_payout", "risk_score": 72,
+                         "admin_privileges": {"mutable_fees": ["setTax"]}, "audited_at": 2})
+    db.save_pool(conn, {"token_address": "0xT", "chain": "base", "pool_type": "uniswap",
+                        "lp_usd": 40_000, "market_cap_usd": 500_000, "lp_to_mcap_ratio": 0.08,
+                        "sell_tax_pct": 15.0, "is_honeypot": 0, "checked_at": 3})
+    db.save_flows(conn, "0xP", [
+        {"date": "2026-01-01", "daily_inflow": 100, "daily_outflow": 20, "net_flow": 80,
+         "cumulative_net": 80, "outflow_inflow_ratio": 0.2},
+        {"date": "2026-01-02", "daily_inflow": 10, "daily_outflow": 60, "net_flow": -50,
+         "cumulative_net": 30, "outflow_inflow_ratio": 6.0}])
+    return conn
+
+
+def test_html_report_is_self_contained_and_escaped(tmp_path):
+    from defi_risk import report_html
+    conn = _seeded_db(tmp_path)
+    doc = report_html.build_html(conn, generated_at=0)
+    assert doc.startswith("<!doctype html>")
+    assert "<script>alert(1)</script>" not in doc           # escaped
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in doc
+    assert "http://" not in doc and "https://" not in doc   # no external resources
+    assert "<script src=" not in doc and "<link " not in doc
+    assert "<svg" in doc and "polyline" in doc              # inline flow chart
+    assert 'class="badge high"' in doc                      # score 72 -> high
+    assert 'id="q"' in doc and 'id="risk"' in doc           # live filter controls
+
+
+def test_risk_level_thresholds():
+    from defi_risk import report_html as rh
+    assert rh.risk_level(0) == "low" and rh.risk_level(19.9) == "low"
+    assert rh.risk_level(20) == "med" and rh.risk_level(50) == "med"
+    assert rh.risk_level(51) == "high" and rh.risk_level(None) == "med"
+
+
+def test_build_report_writes_file(tmp_path):
+    from defi_risk import report_html
+    conn = _seeded_db(tmp_path)
+    out = report_html.build_report(conn, tmp_path / "nested" / "report.html")
+    assert out.exists() and out.read_text(encoding="utf-8").count("<h2>") == 3
+
+
+def test_empty_database_report_renders(tmp_path):
+    from defi_risk import db, report_html
+    conn = db.connect(tmp_path / "empty.db")
+    doc = report_html.build_html(conn)
+    assert "no audits yet" in doc and "no pool checks yet" in doc and "no flow series" in doc

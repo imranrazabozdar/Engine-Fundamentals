@@ -311,6 +311,10 @@ def fetch_latest_block(chain: str, api_key: str | None = None) -> int:
     return int(r.json()["result"], 16)
 
 
+class PlanRestricted(RuntimeError):
+    """Explorer refused the request because the API key's plan does not allow it."""
+
+
 def fetch_decoded_logs(address: str, chain: str, days: float = 30, topics=("Deposit", "Withdrawal"),
                        api_key: str | None = None, chunk_blocks: int = 43200 * 1,
                        max_pages: int = 20) -> list[dict]:
@@ -343,6 +347,8 @@ def fetch_decoded_logs(address: str, chain: str, days: float = 30, topics=("Depo
                     msg = str(body.get("message", "")) + str(body.get("result", ""))
                     if "No records found" in msg:
                         break
+                    if is_plan_restriction(msg):
+                        raise PlanRestricted(msg)
                     raise RuntimeError(f"explorer error: {msg}")
                 rows = body["result"]
                 out.extend(rows)
@@ -351,3 +357,119 @@ def fetch_decoded_logs(address: str, chain: str, days: float = 30, topics=("Depo
                     break
             lo = hi + 1
     return out
+
+
+# --- JSON-RPC log fallback (free-tier explorer restrictions) -------------------------
+PUBLIC_RPC = {
+    "eth": "https://ethereum-rpc.publicnode.com",
+    "base": "https://base-rpc.publicnode.com",
+    "bsc": "https://bsc-rpc.publicnode.com",
+}
+RPC_ENV = {"eth": "ETH_RPC_URL", "base": "BASE_RPC_URL", "bsc": "BSC_RPC_URL"}
+RESTRICTION_HINTS = ("upgrade", "free", "not supported", "pro plan", "restricted",
+                     "not available", "max rate", "deprecated")
+RPC_CHUNK_BLOCKS = 2000
+RPC_MIN_CHUNK = 50
+
+
+def rpc_url_for(chain: str, override: str | None = None) -> str:
+    """--rpc-url wins, then <CHAIN>_RPC_URL from the environment, then the public endpoint."""
+    if override:
+        return override
+    return os.environ.get(RPC_ENV[chain]) or PUBLIC_RPC[chain]
+
+
+def is_plan_restriction(message: str) -> bool:
+    m = (message or "").lower()
+    return any(h in m for h in RESTRICTION_HINTS)
+
+
+def rpc_call(url: str, method: str, params: list):
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    r = requests.post(url, json=body, timeout=TIMEOUT)
+    r.raise_for_status()
+    out = r.json()
+    if "error" in out:
+        raise RuntimeError(f"rpc {method}: {out['error']}")
+    return out["result"]
+
+
+def block_ranges(start: int, end: int, chunk: int) -> list[tuple[int, int]]:
+    """Contiguous, non-overlapping inclusive [lo, hi] ranges covering start..end."""
+    if chunk < 1:
+        raise ValueError("chunk must be >= 1")
+    out, lo = [], start
+    while lo <= end:
+        hi = min(end, lo + chunk - 1)
+        out.append((lo, hi))
+        lo = hi + 1
+    return out
+
+
+def fetch_logs_rpc(address: str, chain: str, days: float = 30, topics=("Deposit", "Withdrawal"),
+                   rpc_url: str | None = None, chunk_blocks: int = RPC_CHUNK_BLOCKS,
+                   call=rpc_call) -> list[dict]:
+    """eth_getLogs over the last `days`, in chunked block ranges.
+
+    Chunks are halved on 'range too large' / 'limit' style errors and retried. Each log gets
+    'timeStamp' from its block (cached per block), so decode_log works unchanged.
+    `call` is injectable for tests.
+    """
+    url = rpc_url_for(chain, rpc_url)
+    latest = int(call(url, "eth_blockNumber", []), 16)
+    start = max(0, latest - int(days * BLOCKS_PER_DAY[chain]))
+    ranges = block_ranges(start, latest, chunk_blocks)
+    logs: list[dict] = []
+    block_ts: dict[int, int] = {}
+    for topic_name in topics:
+        topic0 = EVENT_TOPICS[topic_name]
+        pending = list(ranges)
+        while pending:
+            lo, hi = pending.pop(0)
+            try:
+                got = call(url, "eth_getLogs", [{
+                    "address": address, "topics": [topic0],
+                    "fromBlock": hex(lo), "toBlock": hex(hi)}])
+            except RuntimeError as e:
+                msg = str(e).lower()
+                size = hi - lo + 1
+                if ("range" in msg or "limit" in msg or "too" in msg or "exceed" in msg) \
+                        and size > RPC_MIN_CHUNK:
+                    mid = lo + size // 2
+                    pending[0:0] = [(lo, mid - 1), (mid, hi)]
+                    continue
+                raise
+            logs.extend(got)
+    for lg in logs:
+        bn = int(lg["blockNumber"], 16)
+        if bn not in block_ts:
+            blk = call(url, "eth_getBlockByNumber", [hex(bn), False])
+            block_ts[bn] = int(blk["timestamp"], 16)
+        lg["timeStamp"] = hex(block_ts[bn])
+    return logs
+
+
+def fetch_logs(address: str, chain: str, days: float = 30, topics=("Deposit", "Withdrawal"),
+               api_key: str | None = None, rpc_url: str | None = None, source: str = "auto",
+               call=rpc_call) -> tuple[list[dict], str]:
+    """Logs from the explorer or JSON-RPC. Returns (raw_logs, source_used).
+
+    source="auto": explorer first; on a plan restriction or missing key, use JSON-RPC.
+    source="rpc" (or --rpc-url given): JSON-RPC only.
+    source="explorer": explorer only, errors are raised.
+    """
+    if rpc_url:
+        source = "rpc"
+    if source == "rpc":
+        return fetch_logs_rpc(address, chain, days, topics, rpc_url, call=call), "rpc"
+    key = api_key or os.environ.get("ETHERSCAN_API_KEY")
+    if not key:
+        if source == "explorer":
+            raise RuntimeError("ETHERSCAN_API_KEY is not set")
+        return fetch_logs_rpc(address, chain, days, topics, None, call=call), "rpc (no key)"
+    try:
+        return fetch_decoded_logs(address, chain, days, topics, key), "explorer"
+    except PlanRestricted:
+        if source == "explorer":
+            raise
+        return fetch_logs_rpc(address, chain, days, topics, None, call=call), "rpc (plan restricted)"

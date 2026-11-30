@@ -199,6 +199,17 @@ def scan_token(token: str, chain: str, holders_json: str | None = None,
         rec["lp_locked_pct"] = lp_locked_pct(lp_holders, lockers)
     else:
         notes.append("no LP holder data: pass --lp-holders-json to measure lock/burn")
+
+    try:
+        gp = goplus_security(token, chain)
+        if gp:
+            for k, v in gp.items():
+                if v is not None and (rec.get(k) is None):
+                    rec[k] = v
+        else:
+            notes.append("GoPlus has no record for this token")
+    except (requests.RequestException, RuntimeError, ValueError) as e:
+        notes.append(f"goplus unavailable: {e}")
     return rec
 
 
@@ -263,7 +274,7 @@ def fetch_feeds() -> tuple[list[dict], list[dict]]:
 def discover(min_lp_usd: float = DEFAULT_MIN_LP_USD, min_lp_mcap: float = DEFAULT_MIN_LP_MCAP,
              limit: int = 30, chains: tuple[str, ...] = DISCOVERY_CHAINS,
              profiles: list[dict] | None = None, boosts: list[dict] | None = None,
-             scan=None) -> dict:
+             scan=None, safe_only: bool = False) -> dict:
     """Scan the newest DexScreener profile and boost tokens on Base and Solana.
 
     Returns {"qualified": [...], "rejected": [{...reason}], "scanned": n}.
@@ -282,8 +293,127 @@ def discover(min_lp_usd: float = DEFAULT_MIN_LP_USD, min_lp_mcap: float = DEFAUL
                              "reason": f"scan failed: {type(e).__name__}: {e}"})
             continue
         ok, reason = passes_filters(rec, min_lp_usd, min_lp_mcap)
+        if ok and safe_only:
+            ok, reason = passes_safe(rec)
         if ok:
             qualified.append(rec)
         else:
             rejected.append({"token_address": token, "chain": chain, "reason": reason})
     return {"qualified": qualified, "rejected": rejected, "scanned": len(cands)}
+
+
+# --- GoPlus Token Security ------------------------------------------------------------
+GOPLUS_EVM = "https://api.gopluslabs.io/api/v1/token_security/{chain_id}?contract_addresses={token}"
+GOPLUS_SOL = "https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses={token}"
+GOPLUS_TOKEN = "https://api.gopluslabs.io/api/v1/token"
+GOPLUS_CHAIN_ID = {"eth": 1, "base": 8453, "bsc": 56}
+SAFE_MAX_SELL_TAX = 10.0
+_goplus_token_cache: dict = {}
+
+
+def _goplus_auth_header() -> dict:
+    """Optional authenticated access: GOPLUS_APP_KEY + GOPLUS_APP_SECRET.
+
+    Signs a timestamp with sha1(app_key + time + app_secret) and exchanges it for an access
+    token. Without keys the public endpoints are used. Any failure falls back to public.
+    """
+    key = os.environ.get("GOPLUS_APP_KEY")
+    secret = os.environ.get("GOPLUS_APP_SECRET")
+    if not key or not secret:
+        return {}
+    if "token" in _goplus_token_cache:
+        return {"Authorization": f"Bearer {_goplus_token_cache['token']}"}
+    import hashlib
+    import time as _t
+    now = str(int(_t.time()))
+    sign = hashlib.sha1(f"{key}{now}{secret}".encode()).hexdigest()
+    try:
+        r = requests.post(GOPLUS_TOKEN, json={"app_key": key, "time": now, "sign": sign},
+                          timeout=TIMEOUT)
+        r.raise_for_status()
+        tok = (r.json().get("result") or {}).get("access_token")
+    except (requests.RequestException, ValueError):
+        tok = None
+    if not tok:
+        return {}
+    _goplus_token_cache["token"] = tok
+    return {"Authorization": f"Bearer {tok}"}
+
+
+def _flag(v) -> int | None:
+    """GoPlus flags are '0'/'1' strings. Missing or empty means unknown."""
+    if v is None or v == "":
+        return None
+    return 1 if str(v).strip() in ("1", "true", "True") else 0
+
+
+def _pct(v) -> float | None:
+    """GoPlus taxes are fractions ('0.05' = 5%). Missing means unknown."""
+    if v is None or v == "":
+        return None
+    return float(v) * 100
+
+
+def _lp_locked(entries) -> float | None:
+    if not entries:
+        return None
+    total = sum(float(h.get("percent") or 0) for h in entries)
+    locked = sum(float(h.get("percent") or 0) for h in entries if str(h.get("is_locked")) == "1")
+    return locked * 100 if total > 0 else None
+
+
+def parse_goplus_evm(entry: dict) -> dict:
+    return {
+        "is_honeypot": _flag(entry.get("is_honeypot")),
+        "buy_tax_pct": _pct(entry.get("buy_tax")),
+        "sell_tax_pct": _pct(entry.get("sell_tax")),
+        "is_mintable": _flag(entry.get("is_mintable")),
+        "is_proxy": _flag(entry.get("is_proxy")),
+        "lp_locked_pct": _lp_locked(entry.get("lp_holders")),
+    }
+
+
+def parse_goplus_solana(entry: dict) -> dict:
+    mint = entry.get("mintable") or {}
+    return {
+        "is_honeypot": None,      # not reported for Solana tokens
+        "buy_tax_pct": None,
+        "sell_tax_pct": None,
+        "is_mintable": _flag(mint.get("status")) if isinstance(mint, dict) else None,
+        "is_proxy": None,
+        "lp_locked_pct": _lp_locked(entry.get("lp_holders")),
+    }
+
+
+def goplus_security(token: str, chain: str, timeout: int = TIMEOUT) -> dict | None:
+    """Parsed GoPlus record for the token, or None if GoPlus has no entry for it."""
+    headers = _goplus_auth_header()
+    if chain == "sol":
+        url = GOPLUS_SOL.format(token=token)
+    elif chain in GOPLUS_CHAIN_ID:
+        url = GOPLUS_EVM.format(chain_id=GOPLUS_CHAIN_ID[chain], token=token)
+    else:
+        raise ValueError(f"GoPlus does not cover chain {chain}")
+    r = requests.get(url, headers=headers, timeout=timeout)
+    r.raise_for_status()
+    body = r.json()
+    if str(body.get("code")) != "1":
+        raise RuntimeError(f"goplus error {body.get('code')}: {body.get('message')}")
+    result = body.get("result") or {}
+    entry = next(iter(result.values()), None) if result else None
+    if not entry:
+        return None
+    return parse_goplus_solana(entry) if chain == "sol" else parse_goplus_evm(entry)
+
+
+def passes_safe(rec: dict, max_sell_tax: float = SAFE_MAX_SELL_TAX) -> tuple[bool, str]:
+    """--safe-only rule: reject honeypots and sell tax above max_sell_tax percent.
+
+    Unknown values do not cause rejection; only confirmed flags do.
+    """
+    if rec.get("is_honeypot") == 1:
+        return False, "GoPlus flags honeypot"
+    sell = rec.get("sell_tax_pct")
+    if sell is not None and sell > max_sell_tax:
+        return False, f"sell tax {sell:.1f}% > {max_sell_tax:g}%"
+    return True, "ok"

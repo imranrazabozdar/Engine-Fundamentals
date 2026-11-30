@@ -22,6 +22,7 @@ import requests
 from . import contract_auditor, curve_modeler, db, flow_sustainability, launch_scanner
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+ROOT_DATA = Path(__file__).resolve().parents[1] / "data"
 
 
 def load_env_file(path: Path = ENV_FILE) -> int:
@@ -90,8 +91,11 @@ def _events_from_explorer(args):
     topics = tuple(t.strip() for t in args.events.split(",") if t.strip())
     if args.holder and "Transfer" not in topics:
         topics = ("Transfer",)
-    decoded_logs = contract_auditor.decode_logs(contract_auditor.fetch_decoded_logs(
-        args.address, args.chain, days=args.days, topics=topics, api_key=args.api_key))
+    raw, used = contract_auditor.fetch_logs(
+        args.address, args.chain, days=args.days, topics=topics, api_key=args.api_key,
+        rpc_url=args.rpc_url, source=args.source)
+    decoded_logs = contract_auditor.decode_logs(raw)
+    args.log_source = used
     price = args.price_usd
     if price is None:
         price = launch_scanner.fetch_price_usd(args.address, args.chain)
@@ -110,7 +114,7 @@ def cmd_flows(args) -> int:
     try:
         if args.chain:
             events, price, n_logs = _events_from_explorer(args)
-            source = f"explorer {args.chain}, {n_logs} decoded logs, price {price:g} USD"
+            source = f"{args.log_source} {args.chain}, {n_logs} decoded logs, price {price:g} USD"
             res = flow_sustainability.analyse_events(events, args.start_reserve,
                                                      args.consecutive, args.coverage_threshold)
         else:
@@ -209,6 +213,13 @@ def cmd_pool(args) -> int:
     print(f"Mint authority   : {rec['mint_authority'] or 'none / n/a'}")
     print(f"Freeze authority : {rec['freeze_authority'] or 'none / n/a'}")
     print(f"Sellable (verif.): {rec['sellable_verified']}")
+    hp = rec.get("is_honeypot")
+    print(f"Honeypot (GoPlus): {'unknown' if hp is None else ('YES' if hp else 'no')}")
+    print(f"Buy / sell tax   : {_fmt_pct(rec.get('buy_tax_pct'))} / {_fmt_pct(rec.get('sell_tax_pct'))}")
+    mint = rec.get("is_mintable")
+    proxy = rec.get("is_proxy")
+    print(f"Mintable / proxy : {'unknown' if mint is None else bool(mint)} / "
+          f"{'unknown' if proxy is None else bool(proxy)}")
     for n in rec["notes"]:
         print(f"note: {n}")
     return 0
@@ -217,7 +228,8 @@ def cmd_pool(args) -> int:
 def cmd_discover(args) -> int:
     chains = tuple("sol" if c == "solana" else c for c in args.chains.split(","))
     try:
-        res = launch_scanner.discover(args.min_lp_usd, args.min_lp_mcap, args.limit, chains)
+        res = launch_scanner.discover(args.min_lp_usd, args.min_lp_mcap, args.limit, chains,
+                                      safe_only=args.safe_only)
     except (requests.RequestException, ValueError) as e:
         print(f"discovery failed: {e}", file=sys.stderr)
         return 2
@@ -240,6 +252,18 @@ def cmd_discover(args) -> int:
         print(f"Rejected: {len(res['rejected'])}")
         for r in res["rejected"]:
             print(f"  {r['chain']:5s} {r['token_address']}  {r['reason']}")
+    return 0
+
+
+def cmd_report(args) -> int:
+    from . import report_html
+    conn = db.connect()
+    out = report_html.build_report(conn, args.out)
+    size = out.stat().st_size
+    print(f"Wrote {out} ({size:,} bytes)")
+    print(f"  audits: {conn.execute('select count(*) from contract_audits').fetchone()[0]}  "
+          f"pools: {conn.execute('select count(*) from pool_metrics').fetchone()[0]}  "
+          f"flow rows: {conn.execute('select count(*) from tvl_flows').fetchone()[0]}")
     return 0
 
 
@@ -271,6 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--price-usd", type=float, default=None,
                    help="USD price per token unit (default: DexScreener current price)")
     f.add_argument("--api-key", default=None, help="defaults to $ETHERSCAN_API_KEY")
+    f.add_argument("--rpc-url", default=None,
+                   help="force JSON-RPC eth_getLogs at this URL (default: BASE_RPC_URL/BSC_RPC_URL/public)")
+    f.add_argument("--source", choices=["auto", "explorer", "rpc"], default="auto")
     f.add_argument("--start-reserve", type=float, default=None,
                    help="known reserve at the first day (enables coverage metrics)")
     f.add_argument("--consecutive", type=int, default=3)
@@ -290,12 +317,18 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_curve)
 
+    rp = sub.add_parser("build-report", help="write a self-contained HTML dashboard")
+    rp.add_argument("--out", default=str(ROOT_DATA / "defi_risk_report.html"))
+    rp.set_defaults(func=cmd_report)
+
     d = sub.add_parser("discover", help="scan new DexScreener profiles/boosts on Base and Solana")
     d.add_argument("--min-lp-usd", type=float, default=launch_scanner.DEFAULT_MIN_LP_USD)
     d.add_argument("--min-lp-mcap", type=float, default=launch_scanner.DEFAULT_MIN_LP_MCAP)
     d.add_argument("--limit", type=int, default=30, help="max tokens to scan per run")
     d.add_argument("--chains", default="base,solana")
     d.add_argument("--show-rejected", action="store_true")
+    d.add_argument("--safe-only", action="store_true",
+                   help="reject honeypots and sell tax above 10 percent (GoPlus)")
     d.add_argument("--json", action="store_true")
     d.set_defaults(func=cmd_discover)
 

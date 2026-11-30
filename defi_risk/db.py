@@ -59,11 +59,39 @@ CREATE TABLE IF NOT EXISTS curve_models (
 """
 
 
+# Columns added after the first schema. Existing databases are migrated with ALTER TABLE.
+POOL_EXTRA_COLUMNS = [
+    ("lp_locked_pct", "REAL"),
+    ("is_honeypot", "INTEGER"),
+    ("buy_tax_pct", "REAL"),
+    ("sell_tax_pct", "REAL"),
+    ("is_mintable", "INTEGER"),
+    ("is_proxy", "INTEGER"),
+]
+POOL_COLUMNS = ["token_address", "chain", "pool_type", "lp_usd", "market_cap_usd",
+                "lp_to_mcap_ratio", "top10_holder_pct", "initial_block_cluster_pct",
+                "sellable_verified", "checked_at"] + [c for c, _ in POOL_EXTRA_COLUMNS]
+
+
+def migrate(conn: sqlite3.Connection) -> list[str]:
+    """Add any missing pool_metrics columns. Returns the names of columns added."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(pool_metrics)")}
+    added = []
+    for name, decl in POOL_EXTRA_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE pool_metrics ADD COLUMN {name} {decl}")
+            added.append(name)
+    if added:
+        conn.commit()
+    return added
+
+
 def connect(path: Path | str = DB_PATH) -> sqlite3.Connection:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    migrate(conn)
     return conn
 
 
@@ -91,14 +119,34 @@ def save_flows(conn, address: str, rows: list[dict]) -> int:
 
 
 def save_pool(conn, rec: dict) -> None:
+    values = {
+        "token_address": rec["token_address"], "chain": rec["chain"],
+        "pool_type": rec.get("pool_type"), "lp_usd": rec.get("lp_usd"),
+        "market_cap_usd": rec.get("market_cap_usd"),
+        "lp_to_mcap_ratio": rec.get("lp_to_mcap_ratio"),
+        "top10_holder_pct": rec.get("top10_holder_pct"),
+        "initial_block_cluster_pct": rec.get("initial_block_cluster_pct"),
+        "sellable_verified": None if rec.get("sellable_verified") is None
+        else int(bool(rec["sellable_verified"])),
+        "checked_at": rec.get("checked_at", now()),
+        "lp_locked_pct": rec.get("lp_locked_pct"),
+        "is_honeypot": _flag(rec.get("is_honeypot")),
+        "buy_tax_pct": rec.get("buy_tax_pct"),
+        "sell_tax_pct": rec.get("sell_tax_pct"),
+        "is_mintable": _flag(rec.get("is_mintable")),
+        "is_proxy": _flag(rec.get("is_proxy")),
+    }
+    cols = list(values)
     conn.execute(
-        "INSERT OR REPLACE INTO pool_metrics VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (rec["token_address"], rec["chain"], rec.get("pool_type"), rec.get("lp_usd"),
-         rec.get("market_cap_usd"), rec.get("lp_to_mcap_ratio"), rec.get("top10_holder_pct"),
-         rec.get("initial_block_cluster_pct"),
-         None if rec.get("sellable_verified") is None else int(bool(rec["sellable_verified"])),
-         rec.get("checked_at", now())))
+        f"INSERT OR REPLACE INTO pool_metrics ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+        [values[c] for c in cols])
     conn.commit()
+
+
+def _flag(v):
+    if v is None:
+        return None
+    return int(bool(v))
 
 
 def save_curve(conn, rec: dict) -> None:
