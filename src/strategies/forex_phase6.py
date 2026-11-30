@@ -23,6 +23,9 @@ from __future__ import annotations
 import argparse
 import math
 import sqlite3
+import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import numpy as np
@@ -245,6 +248,100 @@ def fx4_momentum(frames: dict[str, pd.DataFrame]) -> list[dict]:
     return trades
 
 
+
+# ------------------------------------------------------------ CFTC COT (FX-1)
+COT_DIR = DATA / "cftc"
+COT_YEARS = [2023, 2024, 2025, 2026]
+COT_URL = "https://www.cftc.gov/files/dea/history/fut_fin_txt_{y}.zip"
+COT_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/124.0 Safari/537.36")
+COT_MARKETS = {  # market name in TFF file -> currency
+    "EURO FX - CHICAGO MERCANTILE EXCHANGE": "EUR",
+    "BRITISH POUND - CHICAGO MERCANTILE EXCHANGE": "GBP",
+    "JAPANESE YEN - CHICAGO MERCANTILE EXCHANGE": "JPY",
+    "AUSTRALIAN DOLLAR - CHICAGO MERCANTILE EXCHANGE": "AUD",
+    "CANADIAN DOLLAR - CHICAGO MERCANTILE EXCHANGE": "CAD",
+    "SWISS FRANC - CHICAGO MERCANTILE EXCHANGE": "CHF",
+    "NZ DOLLAR - CHICAGO MERCANTILE EXCHANGE": "NZD",
+}
+# pair -> (currency, invert). USD-base pairs invert the currency's net positioning.
+PAIR_CCY = {"EURUSD=X": ("EUR", False), "GBPUSD=X": ("GBP", False),
+            "AUDUSD=X": ("AUD", False), "NZDUSD=X": ("NZD", False),
+            "USDJPY=X": ("JPY", True), "USDCAD=X": ("CAD", True), "USDCHF=X": ("CHF", True)}
+
+
+def fetch_cot() -> bool:
+    """Download CFTC TFF futures-only archives into data/cftc/. Returns True if all present."""
+    COT_DIR.mkdir(parents=True, exist_ok=True)
+    missing = []
+    for y in COT_YEARS:
+        target = COT_DIR / f"fut_fin_txt_{y}.zip"
+        if target.exists() and target.stat().st_size > 10_000:
+            continue
+        try:
+            req = urllib.request.Request(COT_URL.format(y=y), headers={
+                "User-Agent": COT_UA, "Accept": "application/zip,*/*"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = r.read()
+            if not data.startswith(b"PK"):
+                raise ValueError("response is not a zip archive")
+            target.write_bytes(data)
+            print(f"  downloaded {target.name} ({len(data)} bytes)")
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError) as e:
+            print(f"  {target.name}: {e}")
+            missing.append(target.name)
+    return not missing
+
+
+def parse_cot() -> pd.DataFrame:
+    """Weekly Leveraged Funds Long/Short per currency, with trailing 52-week percentile of net."""
+    frames = []
+    for y in COT_YEARS:
+        txt = COT_DIR / f"ex_{y}" / "FinFutYY.txt"
+        if not txt.exists():
+            import zipfile
+            with zipfile.ZipFile(COT_DIR / f"fut_fin_txt_{y}.zip") as z:
+                z.extractall(COT_DIR / f"ex_{y}")
+        frames.append(pd.read_csv(txt, usecols=[
+            "Market_and_Exchange_Names", "Report_Date_as_YYYY-MM-DD",
+            "Lev_Money_Positions_Long_All", "Lev_Money_Positions_Short_All"]))
+    df = pd.concat(frames, ignore_index=True)
+    df["market"] = df["Market_and_Exchange_Names"].str.strip()
+    df = df[df["market"].isin(COT_MARKETS)].copy()
+    df["ccy"] = df["market"].map(COT_MARKETS)
+    df["as_of"] = pd.to_datetime(df["Report_Date_as_YYYY-MM-DD"], utc=True)
+    df["net"] = df["Lev_Money_Positions_Long_All"] - df["Lev_Money_Positions_Short_All"]
+    df = df.drop_duplicates(["ccy", "as_of"]).sort_values(["ccy", "as_of"])
+    df["pct52"] = df.groupby("ccy")["net"].transform(
+        lambda x: x.rolling(52, min_periods=52).rank(pct=True) * 100)
+    # Zero lookahead: report as-of Tuesday is public Friday; usable from the Monday 00:00 UTC
+    # after that Friday.
+    friday = df["as_of"] + pd.to_timedelta((4 - df["as_of"].dt.dayofweek) % 7, unit="D")
+    df["available"] = (friday + pd.Timedelta(days=3)).dt.normalize()
+    return df[["ccy", "as_of", "available", "net", "pct52"]].reset_index(drop=True)
+
+
+def pair_pct_on_bars(cot: pd.DataFrame, pair: str, idx: pd.DatetimeIndex) -> pd.Series:
+    """Latest published percentile at or before each bar open (zero lookahead)."""
+    ccy, invert = PAIR_CCY[pair]
+    src = cot[cot["ccy"] == ccy].dropna(subset=["pct52"]).sort_values("available")
+    avail = src["available"].dt.tz_convert("UTC").astype("datetime64[ns, UTC]").to_numpy()
+    vals = src["pct52"].to_numpy(dtype=float)
+    t_ns = idx.tz_convert("UTC").astype("datetime64[ns, UTC]").to_numpy()
+    pos = np.searchsorted(avail, t_ns, side="right") - 1
+    out = np.where(pos >= 0, vals[np.clip(pos, 0, None)], np.nan)
+    pct = pd.Series(out, index=idx)
+    return (100 - pct) if invert else pct
+
+
+def fx1_masks(b: pd.DataFrame, pct: pd.Series, session_only: bool) -> tuple[pd.Series, pd.Series]:
+    sess = b["hour"].isin(SESSION_HOURS) if session_only else pd.Series(True, index=b.index)
+    crowd_short = pct < 15
+    crowd_long = pct > 85
+    bull = (b["l"] < b["lo12"]) & (b["c"] > b["lo12"]) & (b["rsi"] < 38)
+    bear = (b["h"] > b["hi12"]) & (b["c"] < b["hi12"]) & (b["rsi"] > 62)
+    return (crowd_short & bull & sess).fillna(False), (crowd_long & bear & sess).fillna(False)
+
 # ------------------------------------------------------------ metrics
 def wilson_lower(wins: int, n: int, z: float = 1.96) -> float:
     if n == 0:
@@ -321,12 +418,38 @@ def main():
     fx_frames = {k: v for k, v in frames.items() if k in FX}
     all_trades += fx4_momentum(fx_frames)
 
+    # FX-1 / FX-1B: CFTC crowded positioning + 4H sweep reclaim (FX pairs only; gold has no
+    # Leveraged Funds series in the TFF archive).
+    cot_ok = fetch_cot()
+    if not cot_ok:
+        print("\nCFTC data not available. Place these files manually in:")
+        print(f"  {COT_DIR}")
+        for y in COT_YEARS:
+            print(f"  fut_fin_txt_{y}.zip")
+        print("FX-1 / FX-1B not run.")
+        cot = None
+    else:
+        cot = parse_cot()
+        print(f"\nCOT rows: {len(cot)}; first as-of {cot['as_of'].min():%Y-%m-%d}, "
+              f"last {cot['as_of'].max():%Y-%m-%d}")
+        for pair in PAIR_CCY:
+            if pair not in frames:
+                continue
+            b = frames[pair]
+            pct = pair_pct_on_bars(cot, pair, b.index)
+            for session_only, key in [(False, "FX-1"), (True, "FX-1B")]:
+                bull, bear = fx1_masks(b, pct, session_only)
+                all_trades += run_barrier(b, bull, 1, FRICTION[pair], pair, key)
+                all_trades += run_barrier(b, bear, -1, FRICTION[pair], pair, key)
+
     trades = pd.DataFrame(all_trades)
     OUT.mkdir(parents=True, exist_ok=True)
     trades.to_csv(OUT / "forex_phase6_oos.csv", index=False)
 
     rows = []
-    strategies = [("FX-2 Liquidity sweep reclaim (08-20 UTC)", "FX-2"),
+    strategies = [("FX-1 CFTC crowded + 4H sweep reclaim (all hours)", "FX-1"),
+                  ("FX-1B CFTC crowded + 4H sweep reclaim (08-20 UTC)", "FX-1B"),
+                  ("FX-2 Liquidity sweep reclaim (08-20 UTC)", "FX-2"),
                   ("FX-3 Volatility coil breakout (08-20 UTC)", "FX-3"),
                   ("FX-4 G7 cross-sectional momentum (24h)", "FX-4")]
     for label, key in strategies:
@@ -340,8 +463,6 @@ def main():
                      "OOS Wilson LB": oos["wlb"], "OOS Net PF": oos["pf"],
                      "OOS Expectancy (R)": oos["exp"], "OOS Max DD %": oos["dd"],
                      "GO": gate(oos)})
-    rows.append({"Strategy": "FX-1 COT crowded positioning + sweep (NOT RUN: cftc.gov 403)",
-                 "GO": "BLOCKED"})
     res = pd.DataFrame(rows)
     res.to_csv(OUT / "forex_phase6_summary.csv", index=False)
 
