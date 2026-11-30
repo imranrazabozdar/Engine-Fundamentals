@@ -1675,3 +1675,49 @@ def test_safe_reason_truncates_and_redacts(monkeypatch):
     r = ls.safe_reason(ValueError("bad key abc123KEY\nnext line " + "x" * 300))
     assert "abc123KEY" not in r and "\n" not in r and len(r) <= 200
     assert r.startswith("ValueError: ")
+
+
+# --- Section 2 tracking columns: Age and LP kept -------------------------------------------
+def test_format_age_hours_then_days():
+    from defi_risk import report_pdf as rp
+    assert rp.format_age(4 * 3600) == "4h"
+    assert rp.format_age(28 * 3600) == "28h"
+    assert rp.format_age(47.9 * 3600) == "48h"
+    assert rp.format_age(5.2 * 86400) == "5.2d"
+    assert rp.format_age(-5) == "n/a" and rp.format_age(None) == "n/a"
+
+
+def test_format_lp_kept_percentage():
+    from defi_risk import report_pdf as rp
+    assert rp.format_lp_kept(100_000, 98_000) == "98%"
+    assert rp.format_lp_kept(100_000, 100_000) == "100%"
+    assert rp.format_lp_kept(100_000, 150_000) == "150%"
+    assert rp.format_lp_kept(0, 10) == "n/a" and rp.format_lp_kept(None, 10) == "n/a"
+
+
+def test_pool_lifecycle_uses_first_snapshot_and_latest_lp(tmp_path):
+    from defi_risk import db, report_pdf as rp
+    conn = db.connect(tmp_path / "life.db")
+    tok = "0x" + "4" * 40
+    now = 1_800_000_000
+    for ts, lp in [(now - 5 * 86400, 100_000), (now - 2 * 86400, 90_000), (now - 4 * 3600, 98_000)]:
+        db.save_pool(conn, {"token_address": tok, "chain": "base", "lp_usd": lp,
+                            "lp_to_mcap_ratio": 0.2, "checked_at": ts})
+    life = rp.pool_lifecycle(conn, now)[(tok, "base")]
+    assert life["age"] == "5.0d"
+    assert life["lp_kept"] == "98%"
+
+
+def test_section2_table_shows_age_and_lp_kept_columns(tmp_path):
+    from defi_risk import db, report_pdf as rp
+    conn = db.connect(tmp_path / "sec2.db")
+    tok = "0x" + "3" * 40
+    now = 1_800_000_000
+    db.save_pool(conn, {"token_address": tok, "chain": "base", "lp_usd": 50_000,
+                        "lp_to_mcap_ratio": 0.2, "checked_at": now - 28 * 3600})
+    db.save_pool(conn, {"token_address": tok, "chain": "base", "lp_usd": 45_000,
+                        "lp_to_mcap_ratio": 0.2, "checked_at": now - 3600})
+    rows = rp.pool_lifecycle(conn, now)
+    assert rows[(tok, "base")]["age"] == "28h" and rows[(tok, "base")]["lp_kept"] == "90%"
+    data = rp.build_pdf_bytes(conn, generated_at=now, radar_db=tmp_path / "none.db")
+    assert data.startswith(b"%PDF-") and _pdf_pages(data) >= 1

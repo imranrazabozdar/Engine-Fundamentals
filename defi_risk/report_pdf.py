@@ -68,6 +68,42 @@ def _date(ts) -> str:
     return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
 
 
+def format_age(seconds: float) -> str:
+    """Hours under 48h ('4h', '28h'), days after that ('5.2d')."""
+    if seconds is None or seconds < 0:
+        return "n/a"
+    hours = seconds / 3600
+    return f"{hours:.0f}h" if hours < 48 else f"{seconds / 86400:.1f}d"
+
+
+def format_lp_kept(first_lp, current_lp) -> str:
+    """Current LP as a percentage of the first observed LP ('98%')."""
+    if first_lp is None or current_lp is None or first_lp <= 0:
+        return "n/a"
+    return f"{current_lp / first_lp * 100:.0f}%"
+
+
+def pool_lifecycle(conn, now: int | None = None) -> dict:
+    """Per (token, chain): first-seen time, age and LP kept, from pool_metrics history.
+
+    pool_metrics gets a new row each time discovery re-checks a qualifying pool. The first row
+    is the first snapshot. The latest row gives the current LP.
+    """
+    now = now or int(time.time())
+    rows = conn.execute(
+        "SELECT token_address, chain, checked_at, lp_usd FROM pool_metrics"
+        " ORDER BY token_address, chain, checked_at").fetchall()
+    out: dict = {}
+    for r in rows:
+        key = (r["token_address"], r["chain"])
+        entry = out.setdefault(key, {"first_ts": r["checked_at"], "first_lp": r["lp_usd"]})
+        entry["last_lp"] = r["lp_usd"]
+    for entry in out.values():
+        entry["age"] = format_age(now - entry["first_ts"])
+        entry["lp_kept"] = format_lp_kept(entry["first_lp"], entry.get("last_lp"))
+    return out
+
+
 def high_risk_warnings(qualifying_pools, audits, threshold: float = HIGH_RISK_SCORE) -> list[dict]:
     """Qualifying EVM tokens whose saved contract audit scores above `threshold`.
 
@@ -244,6 +280,7 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
     # 2. Qualifying pools
     pdf.section("2. Qualifying pools")
     rows, solana_unknown, qual = [], 0, []
+    life = pool_lifecycle(conn, generated_at)
     for p in _latest_pools(conn):
         if ls.reject_code(dict(p)) is not None:
             continue
@@ -255,10 +292,12 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
                      "n/a" if p["lp_to_mcap_ratio"] is None else f"{p['lp_to_mcap_ratio']:.4f}",
                      _pct(p["sell_tax_pct"]),
                      "yes" if p["is_honeypot"] == 1 else ("no" if p["is_honeypot"] == 0 else "n/a"),
-                     "yes" if p["is_mintable"] == 1 else ("no" if p["is_mintable"] == 0 else "n/a")])
+                     "yes" if p["is_mintable"] == 1 else ("no" if p["is_mintable"] == 0 else "n/a"),
+                     life.get((p["token_address"], p["chain"]), {}).get("age", "n/a"),
+                     life.get((p["token_address"], p["chain"]), {}).get("lp_kept", "n/a")])
     pdf.table(["Token", "Chain", "DEX", "LP USD", "Mkt cap USD", "LP/MCap", "Sell tax",
-               "Honeypot", "Mintable"],
-              [70, 14, 26, 30, 34, 22, 22, 22, 22], rows[:60])
+               "Honeypot", "Mintable", "Age", "LP kept"],
+              [60, 12, 24, 28, 32, 20, 20, 20, 20, 20, 20], rows[:60])
     for w in high_risk_warnings(qual, _latest_audits(conn)):
         pdf.note(warning_text(w))
     if solana_unknown:
