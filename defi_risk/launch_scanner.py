@@ -516,3 +516,138 @@ def passes_safe(rec: dict, max_sell_tax: float = SAFE_MAX_SELL_TAX) -> tuple[boo
     if sell is not None and sell > max_sell_tax:
         return False, f"sell tax {sell:.1f}% > {max_sell_tax:g}%"
     return True, "ok"
+
+
+# --- EVM contract audits during discovery and the custom watchlist -------------------------
+import re as _re  # noqa: E402  (kept local to this section)
+
+from . import db as _db  # noqa: E402
+from . import contract_auditor as _ca  # noqa: E402
+from . import flow_sustainability as _fs  # noqa: E402
+
+EVM_CHAINS = ("eth", "base", "bsc")
+AUDIT_LIMIT = 5                      # verified EVM contracts audited per run
+AUDIT_PAUSE_SECONDS = 0.3            # Etherscan free tier allows a few calls per second
+WATCHLIST_PATH = Path(__file__).resolve().parents[1] / "data" / "audit_watchlist.json"
+_ADDRESS_RE = _re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def load_watchlist(path: Path | str = WATCHLIST_PATH) -> tuple[list[tuple[str, str]], str | None]:
+    """Custom contracts from a JSON list of {"address": "0x...", "chain": "bsc"}.
+
+    Returns (entries, note). A missing file is not an error: returns ([], None).
+    Invalid entries are dropped and counted in the note, without printing addresses.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return [], None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], "watchlist unreadable (not valid JSON)"
+    if not isinstance(data, list):
+        return [], "watchlist must be a JSON list"
+    out, dropped = [], 0
+    for e in data:
+        chain = e.get("chain") if isinstance(e, dict) else None
+        addr = e.get("address") if isinstance(e, dict) else None
+        if chain in _ca.CHAINS and isinstance(addr, str) and _ADDRESS_RE.fullmatch(addr):
+            out.append((chain, addr))
+        else:
+            dropped += 1
+    note = f"{dropped} invalid watchlist entr{'y' if dropped == 1 else 'ies'} skipped" if dropped else None
+    return out, note
+
+
+def audit_evm_candidates(candidates: list[tuple[str, str]], audit_fn,
+                         limit: int = AUDIT_LIMIT, sleeper=time.sleep) -> dict:
+    """Audit up to `limit` verified EVM contracts. Unverified ones do not count toward the limit."""
+    audited, skipped = [], Counter()
+    seen = set()
+    for chain, addr in candidates:
+        if chain not in EVM_CHAINS:
+            continue
+        key = (chain, addr.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        if len(audited) >= limit:
+            break
+        try:
+            rep = audit_fn(addr, chain)
+        except Exception as e:  # one failing contract must not stop the scan
+            skipped[type(e).__name__] += 1
+            continue
+        if not rep.get("is_verified"):
+            skipped["unverified"] += 1
+            continue
+        audited.append(rep)
+        sleeper(AUDIT_PAUSE_SECONDS)
+    return {"audited": audited, "skipped": dict(skipped)}
+
+
+def watch_flow(conn, chain: str, addr: str, days: float = 7, fetch_logs=None, price_fn=None) -> dict:
+    """Deposit/withdraw flow check for one contract. Skips cleanly when no price is available,
+    because USD amounts need one."""
+    fetch_logs = fetch_logs or _ca.fetch_logs
+    price_fn = price_fn or fetch_price_usd
+    price = price_fn(addr, chain)
+    if not price:
+        return {"status": "skipped: no USD price for this contract"}
+    raw, used = fetch_logs(addr, chain, days=days, topics=("Deposit", "Withdrawal"))
+    decoded = _ca.decode_logs(raw)
+    events = _fs.events_from_logs(decoded, price_usd=price, decimals=18, mode="contract")
+    if events.empty:
+        return {"status": f"no deposit or withdrawal events ({used})"}
+    res = _fs.analyse_events(events)
+    daily = res.pop("daily")
+    rows = daily.reset_index().rename(columns={"index": "date"}).assign(
+        date=lambda d: d["date"].dt.strftime("%Y-%m-%d")).to_dict("records")
+    _db.save_flows(conn, addr, [
+        {"date": r["date"], "daily_inflow": r["daily_inflow"], "daily_outflow": r["daily_outflow"],
+         "net_flow": r["net_flow"], "cumulative_net": r["cumulative_net"],
+         "outflow_inflow_ratio": None if r["outflow_inflow_ratio"] != r["outflow_inflow_ratio"]
+         else r["outflow_inflow_ratio"]} for r in rows])
+    return {"status": f"ok ({len(rows)} days, {used})", "alerts": len(res["alerts"])}
+
+
+def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=WATCHLIST_PATH,
+                   sleeper=time.sleep) -> dict:
+    """Audit EVM candidates from a discover run, then the custom watchlist (audit + flow check).
+
+    Results are saved to contract_audits (and tvl_flows for watchlist flow checks).
+    Returns counts and skip reasons only. No secrets, no email addresses.
+    """
+    summary = {"discovery": {}, "watchlist": {}, "notes": []}
+    if audit_fn is None:
+        if not os.environ.get("ETHERSCAN_API_KEY"):
+            summary["notes"].append("ETHERSCAN_API_KEY not set; EVM audits skipped")
+            return summary
+        audit_fn = lambda a, c: _ca.audit_contract(address=a, chain=c)  # noqa: E731
+    flow_fn = flow_fn or (lambda c, a: watch_flow(conn, c, a))
+    candidates = [(r["chain"], r["token_address"]) for r in res.get("qualified", [])]
+    candidates += [(r["chain"], r["token_address"]) for r in res.get("rejected", [])]
+    out = audit_evm_candidates(candidates, audit_fn, sleeper=sleeper)
+    for rep in out["audited"]:
+        _db.save_audit(conn, rep)
+    summary["discovery"] = {"audited": len(out["audited"]), "skipped": out["skipped"]}
+
+    entries, note = load_watchlist(watchlist_path)
+    if note:
+        summary["notes"].append(note)
+    watch = {"audited": 0, "flows": {}, "skipped": {}}
+    for chain, addr in entries:
+        try:
+            rep = audit_fn(addr, chain)
+        except Exception as e:
+            watch["skipped"][type(e).__name__] = watch["skipped"].get(type(e).__name__, 0) + 1
+            continue
+        _db.save_audit(conn, rep)
+        watch["audited"] += 1
+        try:
+            status = flow_fn(chain, addr)
+        except Exception as e:
+            status = {"status": f"skipped: {type(e).__name__}"}
+        watch["flows"][f"{chain}:{addr}"] = status["status"]
+    summary["watchlist"] = watch
+    return summary

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
-data/
+data/*
+!data/audit_watchlist.json
 .venv/
 .env
 .env.*

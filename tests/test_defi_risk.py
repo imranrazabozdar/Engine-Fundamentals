@@ -1,5 +1,6 @@
 """Unit tests for the defi_risk module: static privilege detection, reserve-drain alerts,
 bonding-curve inflow and slippage math."""
+import json
 import math
 import os
 from pathlib import Path
@@ -1456,3 +1457,127 @@ def test_ascii_text_maps_typographic_punctuation():
     assert report_pdf.ascii_text("“q” ‘x’") == "\"q\" 'x'"
     assert report_pdf.ascii_text("wait…") == "wait..."
     assert "?" not in report_pdf.ascii_text("—–“”‘’…")
+
+
+# --- EVM audits during discovery and the watchlist -----------------------------------------
+def _rep(addr, chain, verified=True, score=10):
+    return {"address": addr, "chain": chain, "name": f"C{addr[-4:]}", "is_verified": verified,
+            "yield_mechanism": "none_detected", "risk_score": score,
+            "admin_privileges": {}, "audited_at": 1}
+
+
+def _evm(n, chain="base", prefix="0x"):
+    return [(chain, f"0x{i:040x}") for i in range(1, n + 1)]
+
+
+def test_audit_candidates_capped_at_five_verified(monkeypatch):
+    cands = _evm(7)  # 7 candidates, all verified
+    calls = []
+
+    def audit(addr, chain):
+        calls.append(addr)
+        return _rep(addr, chain)
+    out = ls.audit_evm_candidates(cands, audit, sleeper=lambda s: None)
+    assert len(out["audited"]) == 5 and len(calls) == 5
+
+
+def test_audit_skips_unverified_without_counting_and_ignores_non_evm():
+    cands = [("base", "0x" + "1" * 40), ("sol", "SoLMint"), ("eth", "0x" + "2" * 40)] + _evm(6, "bsc")
+    verified = {"0x" + "1" * 40: False}
+
+    def audit(addr, chain):
+        return _rep(addr, chain, verified=verified.get(addr, True))
+    out = ls.audit_evm_candidates(cands, audit, sleeper=lambda s: None)
+    addrs = [r["address"] for r in out["audited"]]
+    assert "0x" + "1" * 40 not in addrs            # unverified
+    assert "SoLMint" not in addrs                  # not EVM
+    assert len(addrs) == 5 and out["skipped"]["unverified"] == 1
+
+
+def test_audit_candidates_dedupe_and_survive_errors():
+    cands = [("base", "0xABC" + "0" * 37), ("base", "0xabc" + "0" * 37)]  # same address, different case
+
+    def audit(addr, chain):
+        raise RuntimeError("explorer down")
+    out = ls.audit_evm_candidates(cands, audit, sleeper=lambda s: None)
+    assert out["audited"] == [] and out["skipped"] == {"RuntimeError": 1}
+
+
+def test_run_evm_audits_persists_discovery_and_watchlist(tmp_path, monkeypatch):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "aud.db")
+    watch = tmp_path / "audit_watchlist.json"
+    custom = "0x" + "9" * 40
+    watch.write_text(json.dumps([{"address": custom, "chain": "bsc"}]), encoding="utf-8")
+    monkeypatch.setenv("ETHERSCAN_API_KEY", "test-key")
+    res = {"qualified": [{"token_address": "0x" + "a" * 40, "chain": "base"}],
+           "rejected": [{"token_address": "0x" + "b" * 40, "chain": "base", "code": "low_lp_usd"}]}
+    seen_flows = []
+    summary = ls.run_evm_audits(conn, res,
+                                audit_fn=lambda a, c: _rep(a, c, score=60),
+                                flow_fn=lambda c, a: (seen_flows.append((c, a)) or {"status": "ok"}),
+                                watchlist_path=watch, sleeper=lambda s: None)
+    rows = conn.execute("SELECT address, chain, risk_score FROM contract_audits ORDER BY address").fetchall()
+    assert {r["address"] for r in rows} == {"0x" + "a" * 40, "0x" + "b" * 40, custom}
+    assert summary["discovery"]["audited"] == 2 and summary["watchlist"]["audited"] == 1
+    assert seen_flows == [("bsc", custom)]
+
+
+def test_watchlist_missing_file_is_a_clean_noop(tmp_path):
+    entries, note = ls.load_watchlist(tmp_path / "missing.json")
+    assert entries == [] and note is None
+
+
+def test_watchlist_drops_invalid_entries_and_reports_count(tmp_path):
+    p = tmp_path / "w.json"
+    p.write_text(json.dumps([{"address": "0x" + "1" * 40, "chain": "base"},
+                             {"address": "not-an-address", "chain": "base"},
+                             {"address": "0x" + "2" * 40, "chain": "sol"},
+                             "junk"]), encoding="utf-8")
+    entries, note = ls.load_watchlist(p)
+    assert entries == [("base", "0x" + "1" * 40)]
+    assert "3 invalid" in note
+    p.write_text("{not json", encoding="utf-8")
+    assert ls.load_watchlist(p) == ([], "watchlist unreadable (not valid JSON)")
+
+
+def test_run_evm_audits_without_key_skips_with_note(tmp_path, monkeypatch):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "nokey.db")
+    monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
+    res = {"qualified": [{"token_address": "0x" + "c" * 40, "chain": "base"}], "rejected": []}
+    summary = ls.run_evm_audits(conn, res, watchlist_path=tmp_path / "none.json")
+    assert summary["notes"] == ["ETHERSCAN_API_KEY not set; EVM audits skipped"]
+    assert conn.execute("SELECT COUNT(*) FROM contract_audits").fetchone()[0] == 0
+
+
+def test_watch_flow_skips_without_price_and_saves_flows_with_price(tmp_path):
+    from defi_risk import db
+    from defi_risk import contract_auditor as ca2
+    conn = db.connect(tmp_path / "flow.db")
+    contract = "0x" + "d" * 40
+    assert ls.watch_flow(conn, "bsc", contract, price_fn=lambda a, c: None)["status"].startswith("skipped")
+
+    day = 1_767_225_600
+    user = "0x" + "ee" * 20
+    logs = [{"topics": [ca2.DEPOSIT_TOPIC, _topic(user)], "data": _word(2 * 10**18),
+             "timeStamp": hex(day)},
+            {"topics": [ca2.WITHDRAWAL_TOPIC, _topic(user)], "data": _word(10**18),
+             "timeStamp": hex(day + 86400)}]
+    out = ls.watch_flow(conn, "bsc", contract, price_fn=lambda a, c: 1000.0,
+                        fetch_logs=lambda a, c, days, topics: (logs, "rpc"))
+    assert out["status"].startswith("ok")
+    rows = conn.execute("SELECT date, daily_inflow, daily_outflow FROM tvl_flows WHERE protocol_address=?",
+                        (contract,)).fetchall()
+    assert len(rows) == 2 and rows[0]["daily_inflow"] == 2000.0 and rows[1]["daily_outflow"] == 1000.0
+
+
+def test_section4_lists_persisted_audits(tmp_path):
+    from defi_risk import db, report_pdf
+    conn = db.connect(tmp_path / "pdf4.db")
+    empty = report_pdf.build_pdf_bytes(conn, generated_at=0, radar_db=tmp_path / "none.db")
+    db.save_audit(conn, _rep("0x" + "e" * 40, "base", score=72))
+    db.save_audit(conn, _rep("0x" + "f" * 40, "bsc", score=5))
+    assert report_pdf.snapshot_stats(conn)["audits"] == 2
+    full = report_pdf.build_pdf_bytes(conn, generated_at=0, radar_db=tmp_path / "none.db")
+    assert full.startswith(b"%PDF-") and len(full) > len(empty)
