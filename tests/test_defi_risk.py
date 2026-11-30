@@ -743,3 +743,241 @@ def test_rpc_batch_reports_item_errors(monkeypatch):
     monkeypatch.setattr(ca.requests, "post", lambda url, json=None, timeout=None: R())
     with pytest.raises(RuntimeError):
         ca.rpc_batch("http://x", [("eth_blockNumber", []), ("eth_blockNumber", [])])
+
+
+# --- rejection telemetry ---------------------------------------------------------------
+def test_discover_tally_counts_each_rejection_reason():
+    feeds = [{"chainId": "base", "tokenAddress": t} for t in
+             ("0xok", "0xnopair", "0xlowlp", "0xnomcap", "0xlowratio", "0xboom")]
+    recs = {
+        "0xok": {"lp_usd": 40_000, "lp_to_mcap_ratio": 0.2},
+        "0xnopair": {"lp_usd": None},
+        "0xlowlp": {"lp_usd": 1_000, "lp_to_mcap_ratio": 0.5},
+        "0xnomcap": {"lp_usd": 40_000, "lp_to_mcap_ratio": None},
+        "0xlowratio": {"lp_usd": 40_000, "lp_to_mcap_ratio": 0.01},
+    }
+
+    def scan(t, c):
+        if t == "0xboom":
+            raise RuntimeError("explode")
+        return {"token_address": t, "chain": c, **recs[t]}
+
+    res = ls.discover(profiles=feeds, boosts=[], scan=scan)
+    assert res["tally"] == {"qualified": 1, "missing_pair_data": 1, "low_lp_usd": 1,
+                            "missing_mcap_data": 1, "low_lp_mcap": 1, "scan_error": 1}
+    assert res["scanned"] == 6
+    codes = {r["token_address"]: r["code"] for r in res["rejected"]}
+    assert codes["0xlowlp"] == "low_lp_usd" and codes["0xboom"] == "scan_error"
+
+
+def test_discover_safe_only_reason_codes_and_rate_limit_signal():
+    feeds = [{"chainId": "base", "tokenAddress": t} for t in ("0xhp", "0xtax", "0xrl", "0xok")]
+    base = {"lp_usd": 50_000, "lp_to_mcap_ratio": 0.2, "chain": "base"}
+    recs = {
+        "0xhp": {**base, "is_honeypot": 1, "sell_tax_pct": 0.0, "goplus_status": "ok"},
+        "0xtax": {**base, "is_honeypot": 0, "sell_tax_pct": 12.0, "goplus_status": "ok"},
+        "0xrl": {**base, "goplus_status": "rate_limited", "rate_limited_services": ["solana_rpc"]},
+        "0xok": {**base, "is_honeypot": 0, "sell_tax_pct": 1.0, "goplus_status": "ok"},
+    }
+    res = ls.discover(profiles=feeds, boosts=[], scan=lambda t, c: {"token_address": t, **recs[t]},
+                      safe_only=True)
+    assert res["tally"]["goplus_honeypot"] == 1
+    assert res["tally"]["goplus_high_tax"] == 1
+    assert res["tally"]["goplus_rate_limited"] == 1
+    assert res["tally"]["qualified"] == 1
+    assert res["signals"]["goplus_rate_limited"] == 1
+    assert res["signals"]["solana_rpc_rate_limited"] == 1
+
+
+def test_discover_signals_recorded_even_when_token_qualifies():
+    feeds = [{"chainId": "base", "tokenAddress": "0xq"}]
+    rec = {"token_address": "0xq", "lp_usd": 40_000, "lp_to_mcap_ratio": 0.2,
+           "goplus_status": "rate_limited"}
+    res = ls.discover(profiles=feeds, boosts=[], scan=lambda t, c: rec, safe_only=False)
+    assert res["tally"] == {"qualified": 1}
+    assert res["signals"] == {"goplus_rate_limited": 1}
+
+
+# --- HTTP 429 pacing and single retry -----------------------------------------------------
+class _Resp:
+    def __init__(self, status=200, payload=None):
+        self.status_code = status
+        self._p = payload if payload is not None else {}
+
+    def json(self):
+        return self._p
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}")
+
+
+def _no_sleep(monkeypatch):
+    waits = []
+    monkeypatch.setattr(ls.time, "sleep", lambda s: waits.append(s))
+    return waits
+
+
+def test_solana_rpc_retries_once_on_429_then_succeeds(monkeypatch):
+    waits = _no_sleep(monkeypatch)
+    seq = [_Resp(429), _Resp(200, {"jsonrpc": "2.0", "result": {"value": 7}, "id": 1})]
+    calls = []
+    monkeypatch.setattr(ls.requests, "post", lambda url, json=None, timeout=None:
+                        (calls.append(url), seq.pop(0))[1])
+    assert ls.solana_rpc("getTokenSupply", ["M"], "http://rpc") == {"value": 7}
+    assert len(calls) == 2
+    assert ls.RETRY_BACKOFF_SECONDS in waits
+
+
+def test_solana_rpc_gives_up_after_second_429(monkeypatch):
+    _no_sleep(monkeypatch)
+    calls = []
+    monkeypatch.setattr(ls.requests, "post", lambda url, json=None, timeout=None:
+                        (calls.append(1), _Resp(429))[1])
+    with pytest.raises(ls.RateLimited):
+        ls.solana_rpc("getTokenLargestAccounts", ["M"], "http://rpc")
+    assert len(calls) == 2  # one request, one retry, no more
+
+
+def test_json_body_429_error_is_treated_as_rate_limit(monkeypatch):
+    _no_sleep(monkeypatch)
+    body = {"jsonrpc": "2.0", "error": {"code": 429, "message": "Too many requests"}, "id": 1}
+    seq = [_Resp(200, body), _Resp(200, {"result": {"value": 1}})]
+    monkeypatch.setattr(ls.requests, "post", lambda url, json=None, timeout=None: seq.pop(0))
+    assert ls.solana_rpc("getTokenSupply", ["M"], "http://rpc") == {"value": 1}
+
+
+def test_goplus_429_retry_and_rate_limited_error(monkeypatch):
+    _no_sleep(monkeypatch)
+    calls = []
+    monkeypatch.setattr(ls.requests, "get", lambda url, headers=None, timeout=None:
+                        (calls.append(1), _Resp(429))[1])
+    with pytest.raises(ls.RateLimited):
+        ls.goplus_security("0xT", "base")
+    assert len(calls) == 2
+
+
+def test_pacing_spaces_consecutive_requests(monkeypatch):
+    waits = _no_sleep(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(ls.time, "monotonic", lambda: now[0])
+    ls._last_request[0] = 100.0  # request just happened
+    ls._pace()
+    assert waits and waits[-1] == pytest.approx(ls.PACING_SECONDS)
+
+
+def test_send_with_retry_returns_non_429_immediately(monkeypatch):
+    _no_sleep(monkeypatch)
+    out = ls.send_with_retry(lambda: _Resp(200, {"ok": True}))
+    assert out.json() == {"ok": True}
+
+
+# --- benchmark gates -------------------------------------------------------------------
+def test_trap_benchmark_meets_acceptance_gates():
+    from defi_risk import validator as v
+    res = v.run_benchmark()
+    o = res["overall"]
+    assert o["recall"] >= v.ACCEPTANCE["recall"]
+    assert o["precision"] >= v.ACCEPTANCE["precision"]
+    assert o["fpr"] <= v.ACCEPTANCE["fpr"]
+    assert res["passed"] is True
+
+
+def test_benchmark_counts_are_consistent_and_cover_every_family():
+    from defi_risk import validator as v
+    res = v.run_benchmark()
+    total = sum(m["tp"] + m["fp"] + m["tn"] + m["fn"] for m in res["families"].values())
+    assert total == len(res["cases"]) == res["overall"]["tp"] + res["overall"]["fp"] + \
+        res["overall"]["tn"] + res["overall"]["fn"]
+    assert set(res["families"]) == {"contract", "flow", "pool"}
+    assert all(m["tp"] + m["fn"] > 0 and m["tn"] + m["fp"] > 0 for m in res["families"].values())
+
+
+def test_benchmark_known_misses_are_reported_not_hidden():
+    from defi_risk import validator as v
+    res = v.run_benchmark()
+    bad = res["cases"][res["cases"]["label"] != res["cases"]["predicted"]]
+    names = set(bad["case"])
+    # documented limitations: pause-only lock is under the threshold; capped fee is flagged
+    assert {"pause_locks_transfers", "capped_fee_control"} <= names
+    assert "CONTRACT" not in v.format_scorecard(res)  # scorecard prints lower-case families
+    assert "missed trap" in v.format_scorecard(res)
+
+
+# --- shadow tracker -----------------------------------------------------------------------
+def _pool(conn, token, lp, sell=2.0, hp=0, mcap=1_000_000, ts=1):
+    from defi_risk import db
+    db.save_pool(conn, {"token_address": token, "chain": "base", "pool_type": "uniswap",
+                        "lp_usd": lp, "market_cap_usd": mcap,
+                        "lp_to_mcap_ratio": lp / mcap if mcap else None,
+                        "sell_tax_pct": sell, "is_honeypot": hp, "checked_at": ts})
+
+
+def test_shadow_snapshot_then_followup_updates(tmp_path):
+    from defi_risk import db, shadow
+    conn = db.connect(tmp_path / "s.db")
+    _pool(conn, "0xGOOD", lp=50_000)
+    _pool(conn, "0xTHIN", lp=2_000)  # not qualifying: never tracked
+
+    market_t0 = {"0xGOOD": {"price_usd": 0.10, "lp_usd": 50_000, "market_cap_usd": 1_000_000}}
+    sec_t0 = {"0xGOOD": {"is_honeypot": 0, "sell_tax_pct": 2.0, "buy_tax_pct": 1.0,
+                         "is_mintable": 0, "is_proxy": 0}}
+    new = shadow.snapshot(conn, market=lambda t, c: market_t0.get(t), security=lambda t, c: sec_t0.get(t),
+                          now=10)
+    assert [n["token_address"] for n in new] == ["0xGOOD"]
+    assert shadow.snapshot(conn, market=lambda t, c: None, security=lambda t, c: None, now=11) == []
+
+    market_t1 = {"0xGOOD": {"price_usd": 0.15, "lp_usd": 40_000}}
+    sec_t1 = {"0xGOOD": {"is_honeypot": 1, "sell_tax_pct": 12.0}}
+    fu = shadow.followup(conn, market=lambda t, c: market_t1.get(t), security=lambda t, c: sec_t1.get(t),
+                         now=20)
+    assert len(fu) == 1
+    f = fu[0]
+    assert f["price_change_pct"] == pytest.approx(50.0)
+    assert f["lp_retention_pct"] == pytest.approx(80.0)
+    assert f["tax_changed"] == 1 and f["honeypot_changed"] == 1
+
+    rows = shadow.summary(conn)
+    assert len(rows) == 1 and rows[0]["token_address"] == "0xGOOD"
+    assert rows[0]["followups"] == 1 and rows[0]["entry_price_usd"] == pytest.approx(0.10)
+    assert rows[0]["price_change_pct"] == pytest.approx(50.0)
+
+
+def test_shadow_small_tax_wobble_is_not_a_tax_change(tmp_path):
+    from defi_risk import db, shadow
+    conn = db.connect(tmp_path / "s2.db")
+    _pool(conn, "0xA", lp=30_000, mcap=300_000)  # ratio 0.1 qualifies
+    shadow.snapshot(conn, market=lambda t, c: {"price_usd": 1.0},
+                    security=lambda t, c: {"sell_tax_pct": 3.0, "is_honeypot": 0}, now=1)
+    f = shadow.followup(conn, market=lambda t, c: {"price_usd": 0.5},
+                        security=lambda t, c: {"sell_tax_pct": 3.5, "is_honeypot": 0}, now=2)[0]
+    assert f["tax_changed"] == 0 and f["honeypot_changed"] == 0
+    assert f["price_change_pct"] == pytest.approx(-50.0)
+
+
+def test_shadow_missing_market_data_is_recorded_as_unknown(tmp_path):
+    from defi_risk import db, shadow
+    conn = db.connect(tmp_path / "s3.db")
+    _pool(conn, "0xB", lp=30_000, mcap=300_000)
+    shadow.snapshot(conn, market=lambda t, c: {"price_usd": 2.0}, security=lambda t, c: None, now=1)
+    f = shadow.followup(conn, market=lambda t, c: None, security=lambda t, c: None, now=2)[0]
+    assert f["price_change_pct"] is None and f["lp_retention_pct"] is None
+    assert f["tax_changed"] is None and f["honeypot_changed"] is None
+
+
+# --- CLI wiring ---------------------------------------------------------------------------
+def test_cli_parser_builds_and_every_subcommand_has_a_handler():
+    from defi_risk import cli
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if a.dest == "cmd")
+    expected = {"audit-contract", "analyze-flows", "sim-curve", "discover", "check-pool",
+                "build-report", "validate-benchmark", "shadow-track"}
+    assert expected <= set(sub.choices)
+    for name in expected:
+        ns = parser.parse_args([name] + {
+            "audit-contract": ["--address", "0x" + "1" * 40, "--chain", "eth"],
+            "analyze-flows": ["--address", "0x1", "--csv", "x.csv"],
+            "sim-curve": ["--virtual-quote", "1", "--virtual-token", "1", "--position-usd", "1"],
+            "check-pool": ["--token", "T", "--chain", "base"],
+        }.get(name, []))
+        assert callable(ns.func), name

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections import Counter
 from pathlib import Path
 
 import requests
@@ -30,6 +32,7 @@ PUBLIC_SOLANA_RPC = "https://api.mainnet-beta.solana.com"
 DISCOVERY_CHAINS = ("base", "sol")
 DEFAULT_MIN_LP_USD = 15_000.0
 DEFAULT_MIN_LP_MCAP = 0.05
+SAFE_MAX_SELL_TAX = 10.0
 CHAIN_IDS = {"eth": "ethereum", "bsc": "bsc", "base": "base", "sol": "solana"}
 BURN_ADDRESSES = {
     "0x000000000000000000000000000000000000dead",
@@ -38,6 +41,42 @@ BURN_ADDRESSES = {
     "1nc1nerator11111111111111111111111111111111",
 }
 TIMEOUT = 30
+PACING_SECONDS = 0.25          # minimum gap between requests to public endpoints
+RETRY_BACKOFF_SECONDS = 2.0    # single retry after HTTP 429
+_last_request = [0.0]
+
+
+class RateLimited(RuntimeError):
+    """A public endpoint kept answering HTTP 429 after the single retry."""
+
+
+def _pace() -> None:
+    wait = PACING_SECONDS - (time.monotonic() - _last_request[0])
+    if wait > 0:
+        time.sleep(wait)
+    _last_request[0] = time.monotonic()
+
+
+def _is_rate_limited(resp) -> bool:
+    if getattr(resp, "status_code", 200) == 429:
+        return True
+    try:
+        err = resp.json().get("error") or {}
+    except (ValueError, AttributeError):
+        return False
+    return str(err.get("code")) == "429" if isinstance(err, dict) else False
+
+
+def send_with_retry(send, limited=_is_rate_limited):
+    """Paced request. On a rate-limit response wait RETRY_BACKOFF_SECONDS and retry once."""
+    for attempt in range(2):
+        _pace()
+        resp = send()
+        if not limited(resp):
+            return resp
+        if attempt == 0:
+            time.sleep(RETRY_BACKOFF_SECONDS)
+    raise RateLimited("HTTP 429 (rate limited) after one retry")
 
 
 def fetch_dexscreener(token: str, chain: str) -> dict | None:
@@ -54,6 +93,7 @@ def fetch_dexscreener(token: str, chain: str) -> dict | None:
         "lp_usd": float((best.get("liquidity") or {}).get("usd") or 0),
         "market_cap_usd": float(best.get("marketCap") or best.get("fdv") or 0),
         "pair_created_at": best.get("pairCreatedAt"),
+        "price_usd": float(best["priceUsd"]) if best.get("priceUsd") else None,
     }
 
 
@@ -65,7 +105,7 @@ def solana_rpc_url() -> str:
 def solana_rpc(method: str, params: list, rpc_url: str | None = None):
     rpc_url = rpc_url or solana_rpc_url()
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
-    r = requests.post(rpc_url, json=body, timeout=TIMEOUT)
+    r = send_with_retry(lambda: requests.post(rpc_url, json=body, timeout=TIMEOUT))
     r.raise_for_status()
     out = r.json()
     if "error" in out:
@@ -182,6 +222,9 @@ def scan_token(token: str, chain: str, holders_json: str | None = None,
                 holders = conc["holders"]
                 total_supply = total_supply or conc["supply"]
             total_supply = total_supply or mint["supply"]
+        except RateLimited as e:
+            rec["rate_limited_services"] = rec.get("rate_limited_services", []) + ["solana_rpc"]
+            notes.append(f"solana rpc rate limited: {e}")
         except (requests.RequestException, RuntimeError, KeyError) as e:
             notes.append(f"solana rpc unavailable: {e}")
     if holders is not None:
@@ -203,12 +246,18 @@ def scan_token(token: str, chain: str, holders_json: str | None = None,
     try:
         gp = goplus_security(token, chain)
         if gp:
+            rec["goplus_status"] = "ok"
             for k, v in gp.items():
                 if v is not None and (rec.get(k) is None):
                     rec[k] = v
         else:
+            rec["goplus_status"] = "no_record"
             notes.append("GoPlus has no record for this token")
+    except RateLimited as e:
+        rec["goplus_status"] = "rate_limited"
+        notes.append(f"goplus rate limited: {e}")
     except (requests.RequestException, RuntimeError, ValueError) as e:
+        rec["goplus_status"] = "error"
         notes.append(f"goplus unavailable: {e}")
     return rec
 
@@ -271,13 +320,52 @@ def fetch_feeds() -> tuple[list[dict], list[dict]]:
     return prof.json(), boost.json()
 
 
+REJECT_TEXT = {
+    "scan_error": "scan failed",
+    "missing_pair_data": "no DEX pair with liquidity data",
+    "low_lp_usd": "liquidity below minimum",
+    "missing_mcap_data": "no market cap data (LP/MCap unknown)",
+    "low_lp_mcap": "LP/MCap below minimum",
+    "goplus_honeypot": "GoPlus flags honeypot",
+    "goplus_high_tax": "GoPlus sell tax above maximum",
+    "goplus_rate_limited": "GoPlus rate limited; safety unknown (--safe-only)",
+}
+
+
+def reject_code(rec: dict, min_lp_usd: float = DEFAULT_MIN_LP_USD,
+                min_lp_mcap: float = DEFAULT_MIN_LP_MCAP, safe_only: bool = False,
+                max_sell_tax: float = SAFE_MAX_SELL_TAX) -> str | None:
+    """First failing check as a stable code, or None if the token qualifies."""
+    lp = rec.get("lp_usd")
+    if lp is None:
+        return "missing_pair_data"
+    if lp < min_lp_usd:
+        return "low_lp_usd"
+    ratio = rec.get("lp_to_mcap_ratio")
+    if ratio is None:
+        return "missing_mcap_data"
+    if ratio < min_lp_mcap:
+        return "low_lp_mcap"
+    if safe_only:
+        if rec.get("goplus_status") in ("rate_limited", "error"):
+            return "goplus_rate_limited"
+        if rec.get("is_honeypot") == 1:
+            return "goplus_honeypot"
+        sell = rec.get("sell_tax_pct")
+        if sell is not None and sell > max_sell_tax:
+            return "goplus_high_tax"
+    return None
+
+
 def discover(min_lp_usd: float = DEFAULT_MIN_LP_USD, min_lp_mcap: float = DEFAULT_MIN_LP_MCAP,
              limit: int = 30, chains: tuple[str, ...] = DISCOVERY_CHAINS,
              profiles: list[dict] | None = None, boosts: list[dict] | None = None,
              scan=None, safe_only: bool = False) -> dict:
     """Scan the newest DexScreener profile and boost tokens on Base and Solana.
 
-    Returns {"qualified": [...], "rejected": [{...reason}], "scanned": n}.
+    Returns {"qualified", "rejected", "scanned", "tally", "signals"}.
+      tally    : count per outcome (qualified, or each rejection code)
+      signals  : rate-limit telemetry seen during the run (even when a token still qualified)
     `scan` is injectable for tests; it defaults to scan_token.
     """
     if profiles is None or boosts is None:
@@ -285,21 +373,31 @@ def discover(min_lp_usd: float = DEFAULT_MIN_LP_USD, min_lp_mcap: float = DEFAUL
     cands = candidates_from_feeds(profiles, boosts, chains)[:limit]
     scan = scan or scan_token
     qualified, rejected = [], []
+    tally: Counter = Counter()
+    signals: Counter = Counter()
     for chain, token in cands:
         try:
             rec = scan(token, chain)
         except Exception as e:  # keep scanning other tokens
-            rejected.append({"token_address": token, "chain": chain,
+            code = "scan_error"
+            rejected.append({"token_address": token, "chain": chain, "code": code,
                              "reason": f"scan failed: {type(e).__name__}: {e}"})
+            tally[code] += 1
             continue
-        ok, reason = passes_filters(rec, min_lp_usd, min_lp_mcap)
-        if ok and safe_only:
-            ok, reason = passes_safe(rec)
-        if ok:
+        for svc in rec.get("rate_limited_services", []):
+            signals[f"{svc}_rate_limited"] += 1
+        if rec.get("goplus_status") == "rate_limited":
+            signals["goplus_rate_limited"] += 1
+        code = reject_code(rec, min_lp_usd, min_lp_mcap, safe_only)
+        if code is None:
             qualified.append(rec)
+            tally["qualified"] += 1
         else:
-            rejected.append({"token_address": token, "chain": chain, "reason": reason})
-    return {"qualified": qualified, "rejected": rejected, "scanned": len(cands)}
+            rejected.append({"token_address": token, "chain": chain, "code": code,
+                             "reason": REJECT_TEXT[code]})
+            tally[code] += 1
+    return {"qualified": qualified, "rejected": rejected, "scanned": len(cands),
+            "tally": dict(tally), "signals": dict(signals)}
 
 
 # --- GoPlus Token Security ------------------------------------------------------------
@@ -307,7 +405,6 @@ GOPLUS_EVM = "https://api.gopluslabs.io/api/v1/token_security/{chain_id}?contrac
 GOPLUS_SOL = "https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses={token}"
 GOPLUS_TOKEN = "https://api.gopluslabs.io/api/v1/token"
 GOPLUS_CHAIN_ID = {"eth": 1, "base": 8453, "bsc": 56}
-SAFE_MAX_SELL_TAX = 10.0
 _goplus_token_cache: dict = {}
 
 
@@ -394,7 +491,7 @@ def goplus_security(token: str, chain: str, timeout: int = TIMEOUT) -> dict | No
         url = GOPLUS_EVM.format(chain_id=GOPLUS_CHAIN_ID[chain], token=token)
     else:
         raise ValueError(f"GoPlus does not cover chain {chain}")
-    r = requests.get(url, headers=headers, timeout=timeout)
+    r = send_with_retry(lambda: requests.get(url, headers=headers, timeout=timeout))
     r.raise_for_status()
     body = r.json()
     if str(body.get("code")) != "1":

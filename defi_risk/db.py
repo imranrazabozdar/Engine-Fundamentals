@@ -48,6 +48,27 @@ CREATE TABLE IF NOT EXISTS pool_metrics (
     checked_at              INTEGER NOT NULL,
     PRIMARY KEY (token_address, chain, checked_at)
 );
+CREATE TABLE IF NOT EXISTS shadow_observations (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_address     TEXT NOT NULL,
+    chain             TEXT NOT NULL,
+    kind              TEXT NOT NULL,       -- 'entry' (first snapshot) or 'followup'
+    ref_id            INTEGER,             -- entry row for followups
+    observed_at       INTEGER NOT NULL,
+    price_usd         REAL,
+    lp_usd            REAL,
+    market_cap_usd    REAL,
+    is_honeypot       INTEGER,
+    buy_tax_pct       REAL,
+    sell_tax_pct      REAL,
+    is_mintable       INTEGER,
+    is_proxy          INTEGER,
+    price_change_pct  REAL,
+    lp_retention_pct  REAL,
+    tax_changed       INTEGER,
+    honeypot_changed  INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_shadow_token ON shadow_observations (token_address, chain, kind);
 CREATE TABLE IF NOT EXISTS curve_models (
     token_address            TEXT,
     target_multiplier        REAL NOT NULL,

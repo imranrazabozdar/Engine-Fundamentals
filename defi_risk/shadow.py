@@ -1,0 +1,141 @@
+"""Forward shadow tracker.
+
+snapshot()  records one 'entry' observation per qualifying pool that has none yet:
+            price, LP, market cap, and GoPlus tax and honeypot state.
+followup()  re-checks every tracked token and records a 'followup' observation with:
+            price change %, LP retention %, and whether tax or honeypot status changed.
+
+Fetchers are injectable so the logic can be tested offline. The defaults use DexScreener
+and GoPlus through launch_scanner (paced, with one retry on HTTP 429).
+"""
+from __future__ import annotations
+
+import sqlite3
+
+from . import db, launch_scanner as ls
+
+TAX_CHANGE_PP = 1.0  # a change of more than one percentage point counts as a tax change
+
+
+def default_market(token: str, chain: str) -> dict | None:
+    pair = ls.fetch_dexscreener(token, chain)
+    if not pair:
+        return None
+    return {"price_usd": pair.get("price_usd"), "lp_usd": pair.get("lp_usd"),
+            "market_cap_usd": pair.get("market_cap_usd")}
+
+
+def default_security(token: str, chain: str) -> dict | None:
+    try:
+        return ls.goplus_security(token, chain)
+    except ls.RateLimited:
+        return None
+
+
+def _latest_pools(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT p.* FROM pool_metrics p JOIN ("
+        " SELECT token_address, chain, MAX(checked_at) AS mx FROM pool_metrics"
+        " GROUP BY token_address, chain) m "
+        "ON p.token_address=m.token_address AND p.chain=m.chain AND p.checked_at=m.mx").fetchall()
+    return [dict(r) for r in rows]
+
+
+def _entry_rows(conn):
+    return conn.execute(
+        "SELECT * FROM shadow_observations WHERE kind='entry' ORDER BY id").fetchall()
+
+
+def _latest_observation(conn, token: str, chain: str, entry_id: int):
+    return conn.execute(
+        "SELECT * FROM shadow_observations WHERE ref_id=? OR id=? ORDER BY id DESC LIMIT 1",
+        (entry_id, entry_id)).fetchone()
+
+
+def snapshot(conn, market=default_market, security=default_security, now: int | None = None) -> list[dict]:
+    """Insert an entry observation for each qualifying pool without one. Returns new rows."""
+    now = now or db.now()
+    tracked = {(r["token_address"], r["chain"]) for r in _entry_rows(conn)}
+    added = []
+    for pool in _latest_pools(conn):
+        key = (pool["token_address"], pool["chain"])
+        if key in tracked:
+            continue
+        if ls.reject_code(pool) is not None:
+            continue  # not a qualifying pool under the discovery rules
+        m = market(pool["token_address"], pool["chain"]) or {}
+        sec = security(pool["token_address"], pool["chain"]) or {}
+        cur = conn.execute(
+            "INSERT INTO shadow_observations (token_address, chain, kind, observed_at, price_usd,"
+            " lp_usd, market_cap_usd, is_honeypot, buy_tax_pct, sell_tax_pct, is_mintable, is_proxy)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pool["token_address"], pool["chain"], "entry", now, m.get("price_usd"),
+             m.get("lp_usd", pool.get("lp_usd")), m.get("market_cap_usd", pool.get("market_cap_usd")),
+             sec.get("is_honeypot"), sec.get("buy_tax_pct"), sec.get("sell_tax_pct"),
+             sec.get("is_mintable"), sec.get("is_proxy")))
+        conn.commit()
+        added.append({"id": cur.lastrowid, "token_address": pool["token_address"],
+                      "chain": pool["chain"], "price_usd": m.get("price_usd")})
+        tracked.add(key)
+    return added
+
+
+def _pct(a, b):
+    if a is None or b in (None, 0):
+        return None
+    return (a / b - 1) * 100
+
+
+def followup(conn, market=default_market, security=default_security, now: int | None = None) -> list[dict]:
+    """Record a followup observation against each entry. Returns the new rows' summaries."""
+    now = now or db.now()
+    out = []
+    for e in _entry_rows(conn):
+        m = market(e["token_address"], e["chain"]) or {}
+        sec = security(e["token_address"], e["chain"]) or {}
+        price_chg = _pct(m.get("price_usd"), e["price_usd"])
+        lp_ret = None
+        if m.get("lp_usd") is not None and e["lp_usd"]:
+            lp_ret = m["lp_usd"] / e["lp_usd"] * 100
+        tax_changed = None
+        if sec.get("sell_tax_pct") is not None and e["sell_tax_pct"] is not None:
+            tax_changed = int(abs(sec["sell_tax_pct"] - e["sell_tax_pct"]) > TAX_CHANGE_PP)
+        hp_changed = None
+        if sec.get("is_honeypot") is not None and e["is_honeypot"] is not None:
+            hp_changed = int(sec["is_honeypot"] == 1 and e["is_honeypot"] != 1)
+        cur = conn.execute(
+            "INSERT INTO shadow_observations (token_address, chain, kind, ref_id, observed_at,"
+            " price_usd, lp_usd, market_cap_usd, is_honeypot, buy_tax_pct, sell_tax_pct,"
+            " is_mintable, is_proxy, price_change_pct, lp_retention_pct, tax_changed,"
+            " honeypot_changed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (e["token_address"], e["chain"], "followup", e["id"], now, m.get("price_usd"),
+             m.get("lp_usd"), m.get("market_cap_usd"), sec.get("is_honeypot"),
+             sec.get("buy_tax_pct"), sec.get("sell_tax_pct"), sec.get("is_mintable"),
+             sec.get("is_proxy"), price_chg, lp_ret, tax_changed, hp_changed))
+        conn.commit()
+        out.append({"entry_id": e["id"], "token_address": e["token_address"], "chain": e["chain"],
+                    "price_change_pct": price_chg, "lp_retention_pct": lp_ret,
+                    "tax_changed": tax_changed, "honeypot_changed": hp_changed,
+                    "followup_id": cur.lastrowid})
+    return out
+
+
+def summary(conn) -> list[dict]:
+    """Latest followup per tracked token (or the entry itself if none yet)."""
+    out = []
+    for e in _entry_rows(conn):
+        last = conn.execute(
+            "SELECT * FROM shadow_observations WHERE kind='followup' AND ref_id=? "
+            "ORDER BY id DESC LIMIT 1", (e["id"],)).fetchone()
+        out.append({"token_address": e["token_address"], "chain": e["chain"],
+                    "entry_observed_at": e["observed_at"], "entry_price_usd": e["price_usd"],
+                    "entry_lp_usd": e["lp_usd"],
+                    "last_observed_at": (last or e)["observed_at"],
+                    "price_change_pct": None if last is None else last["price_change_pct"],
+                    "lp_retention_pct": None if last is None else last["lp_retention_pct"],
+                    "tax_changed": None if last is None else last["tax_changed"],
+                    "honeypot_changed": None if last is None else last["honeypot_changed"],
+                    "followups": conn.execute(
+                        "SELECT COUNT(*) FROM shadow_observations WHERE kind='followup' AND ref_id=?",
+                        (e["id"],)).fetchone()[0]})
+    return out

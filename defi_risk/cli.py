@@ -21,36 +21,9 @@ import requests
 
 from . import contract_auditor, curve_modeler, db, flow_sustainability, launch_scanner
 
-ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+from .env import ENV_FILE, load_env_file  # noqa: E402  (re-exported for callers and tests)
+
 ROOT_DATA = Path(__file__).resolve().parents[1] / "data"
-
-
-def load_env_file(path: Path = ENV_FILE) -> int:
-    """Load KEY=VALUE lines from a .env file into os.environ, without overriding existing values.
-
-    Pure Python (no python-dotenv). Blank lines and lines starting with # are skipped, an
-    optional leading 'export ' is ignored, and matching single or double quotes around a value
-    are removed. Returns the number of variables newly set.
-    """
-    path = Path(path)
-    if not path.is_file():
-        return 0
-    loaded = 0
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        if key and key not in os.environ:
-            os.environ.setdefault(key, value)
-            loaded += 1
-    return loaded
 
 
 def _dump(obj, as_json: bool) -> None:
@@ -239,19 +212,28 @@ def cmd_discover(args) -> int:
         db.save_pool(conn, {**rec, "checked_at": ts})
     if args.json:
         _dump({"scanned": res["scanned"], "qualified": res["qualified"],
-               "rejected": res["rejected"]}, True)
+               "rejected": res["rejected"], "tally": res["tally"],
+               "signals": res["signals"]}, True)
         return 0
     print(f"Scanned {res['scanned']} tokens from DexScreener profiles + boosts "
-          f"({args.chains}); filters: LP >= {args.min_lp_usd:,.0f} USD, LP/MCap >= {args.min_lp_mcap}")
+          f"({args.chains}); filters: LP >= {args.min_lp_usd:,.0f} USD, LP/MCap >= {args.min_lp_mcap}"
+          + ("; GoPlus safe-only" if args.safe_only else ""))
     print(f"Qualified: {len(res['qualified'])} (saved to pool_metrics)")
     for r in res["qualified"]:
         print(f"  {r['chain']:5s} {r['token_address']}  LP {r['lp_usd']:>12,.0f}  "
               f"MCap {r['market_cap_usd']:>14,.0f}  LP/MCap {r['lp_to_mcap_ratio']:.4f}  "
               f"top10 {_fmt_pct(r['top10_holder_pct'])}")
+    print("Tally:")
+    for code, n in sorted(res["tally"].items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {code:22s} {n}")
+    if res["signals"]:
+        print("Rate-limit signals:")
+        for code, n in sorted(res["signals"].items()):
+            print(f"  {code:22s} {n}")
     if args.show_rejected:
         print(f"Rejected: {len(res['rejected'])}")
         for r in res["rejected"]:
-            print(f"  {r['chain']:5s} {r['token_address']}  {r['reason']}")
+            print(f"  {r['chain']:5s} {r['token_address']}  [{r['code']}] {r['reason']}")
     return 0
 
 
@@ -264,6 +246,44 @@ def cmd_report(args) -> int:
     print(f"  audits: {conn.execute('select count(*) from contract_audits').fetchone()[0]}  "
           f"pools: {conn.execute('select count(*) from pool_metrics').fetchone()[0]}  "
           f"flow rows: {conn.execute('select count(*) from tvl_flows').fetchone()[0]}")
+    return 0
+
+
+def cmd_validate(args) -> int:
+    from . import validator
+    res = validator.run_benchmark()
+    if args.json:
+        _dump({"families": res["families"], "overall": res["overall"],
+               "passed": res["passed"], "acceptance": res["acceptance"],
+               "cases": res["cases"].to_dict("records")}, True)
+        return 0 if res["passed"] else 1
+    print(validator.format_scorecard(res))
+    return 0 if res["passed"] else 1
+
+
+def cmd_shadow(args) -> int:
+    from . import shadow
+    conn = db.connect()
+    new = shadow.snapshot(conn)
+    fu = shadow.followup(conn)
+    rows = shadow.summary(conn)
+    if args.json:
+        _dump({"new_entries": new, "followups": fu, "tracked": rows}, True)
+        return 0
+    print(f"New entry snapshots: {len(new)}   followups recorded: {len(fu)}   tracked: {len(rows)}")
+    if not rows:
+        print("No qualifying pools to track yet (run discover first).")
+        return 0
+    print(f"{'token':46s} {'chain':5s} {'entry px':>12s} {'px chg %':>9s} {'LP kept %':>10s} "
+          f"{'tax chg':>8s} {'honeypot':>9s} {'n':>3s}")
+    for r in rows:
+        def f(v, d=2):
+            return "n/a" if v is None else f"{v:.{d}f}"
+        tax = "n/a" if r["tax_changed"] is None else ("yes" if r["tax_changed"] else "no")
+        hp = "n/a" if r["honeypot_changed"] is None else ("yes" if r["honeypot_changed"] else "no")
+        print(f"{r['token_address']:46s} {r['chain']:5s} {f(r['entry_price_usd'], 8):>12s} "
+              f"{f(r['price_change_pct']):>9s} {f(r['lp_retention_pct'], 1):>10s} "
+              f"{tax:>8s} {hp:>9s} {r['followups']:>3d}")
     return 0
 
 
@@ -316,6 +336,14 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--token", default=None, help="optional token address for the DB record")
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_curve)
+
+    vb = sub.add_parser("validate-benchmark", help="replay known trap patterns through the detectors")
+    vb.add_argument("--json", action="store_true")
+    vb.set_defaults(func=cmd_validate)
+
+    sh = sub.add_parser("shadow-track", help="snapshot qualifying pools and re-check tracked ones")
+    sh.add_argument("--json", action="store_true")
+    sh.set_defaults(func=cmd_shadow)
 
     rp = sub.add_parser("build-report", help="write a self-contained HTML dashboard")
     rp.add_argument("--out", default=str(ROOT_DATA / "defi_risk_report.html"))
