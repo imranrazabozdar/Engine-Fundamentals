@@ -27,12 +27,14 @@ jobs:
         with:
           python-version: "3.13"
 
-      # Restore the most recent database. The key never exists, so the restore-keys prefix
-      # always picks the newest saved entry.
-      - name: Restore scan database
+      # Restore the newest cached databases. The key never exists, so the restore-keys prefix
+      # picks the most recent saved entry. Databases are cached, never uploaded as artifacts.
+      - name: Restore scan databases
         uses: actions/cache/restore@v4
         with:
-          path: data/defi_risk.db
+          path: |
+            data/defi_risk.db
+            data/opportunity_radar.db
           key: defi-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             defi-db-
@@ -46,16 +48,16 @@ jobs:
           SOLANA_RPC_URL: ${{ secrets.SOLANA_RPC_URL }}
           BASE_RPC_URL: ${{ secrets.BASE_RPC_URL }}
           BSC_RPC_URL: ${{ secrets.BSC_RPC_URL }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
-          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
-        run: python -m defi_risk.cli discover --limit 30 --safe-only --email
+        run: python -m defi_risk.cli discover --limit 30 --safe-only
 
       - name: Track shadow observations
         run: python -m defi_risk.cli shadow-track
 
       - name: Shadow summary
         run: python -m defi_risk.cli shadow-summary
+
+      - name: Scan Day-1 opportunities
+        run: python -m opportunity_radar.cli scan --min-score 60
 
       - name: Build PDF and email it
         env:
@@ -64,11 +66,13 @@ jobs:
           ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
         run: python -m defi_risk.cli build-pdf --out data/defi_risk_report.pdf --always-email
 
-      # Save the database under a unique key. The PDF and database are never uploaded as
+      # Save both databases under a unique key. The PDF and databases are never uploaded as
       # artifacts, and the job prints no secret values.
-      - name: Save scan database
+      - name: Save scan databases
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: data/defi_risk.db
+          path: |
+            data/defi_risk.db
+            data/opportunity_radar.db
           key: defi-db-${{ github.run_id }}-${{ github.run_attempt }}

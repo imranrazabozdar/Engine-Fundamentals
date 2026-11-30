@@ -5,7 +5,9 @@ contract audit findings. Text is reduced to ASCII because fpdf2's built-in fonts
 """
 from __future__ import annotations
 
+import sqlite3
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fpdf import FPDF
@@ -102,7 +104,42 @@ class _Report(FPDF):
             self.ln()
 
 
-def build_pdf_bytes(conn, generated_at: int | None = None) -> bytes:
+RADAR_DB = Path(__file__).resolve().parents[1] / "data" / "opportunity_radar.db"
+RADAR_WINDOW_DAYS = 7
+RADAR_TOP_N = 15
+
+
+def radar_items(path: Path | str | None = None, now: int | None = None) -> list[dict] | None:
+    """Top recent radar items, or None when the radar database does not exist yet.
+
+    Opened read-only, so building the report never creates or changes the radar database.
+    """
+    path = Path(path) if path else RADAR_DB
+    if not path.is_file():
+        return None
+    now = now or int(time.time())
+    since = now - RADAR_WINDOW_DAYS * 86400
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT source, title, url, score, published_at, reasons_json FROM opportunities"
+            " WHERE last_seen >= ? AND score > 0 ORDER BY score DESC, published_at DESC LIMIT ?",
+            (since, RADAR_TOP_N)).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def _date(ts) -> str:
+    if not ts:
+        return "unknown"
+    return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str | None = None) -> bytes:
     stats = snapshot_stats(conn)
     sh = stats["shadow"]
     ts = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(generated_at or time.time()))
@@ -166,6 +203,23 @@ def build_pdf_bytes(conn, generated_at: int | None = None) -> bytes:
         "snapshot. A few minutes of tracking says little about performance. Treat these figures as "
         "monitoring, not evidence of edge.", 600))
 
+    radar = radar_items(radar_db, generated_at)
+    pdf.section("5. Top Global Opportunities ($0-$50 Radar)")
+    if radar is None:
+        pdf.set_font("Helvetica", "", 9)
+        pdf.multi_cell(0, 5, "Radar not run yet: data/opportunity_radar.db not found. Run "
+                             "python -m opportunity_radar.cli scan to include this section.")
+    else:
+        pdf.set_font("Helvetica", "", 8)
+        pdf.multi_cell(0, 4, ascii_text(
+            f"Items seen in the last {RADAR_WINDOW_DAYS} days, highest score first. Scores are "
+            "rule-based triage (freshness, low entry capital, verifiable funding or liquidity). "
+            "Spam-filtered items score 0. Not investment advice.", 500))
+        rrows = [[f"{r['score']:.0f}", r["source"], _date(r["published_at"]),
+                  r["title"], r["url"] or "n/a"] for r in radar]
+        pdf.table(["Score", "Source", "Published", "Title", "Link"],
+                  [14, 40, 22, 110, 92], rrows)
+
     pdf.section("4. Contract audit findings")
     crow = []
     for a in _latest_audits(conn):
@@ -178,8 +232,8 @@ def build_pdf_bytes(conn, generated_at: int | None = None) -> bytes:
     return bytes(pdf.output())
 
 
-def build_pdf(conn, out_path: Path | str) -> Path:
-    data = build_pdf_bytes(conn)
+def build_pdf(conn, out_path: Path | str, radar_db: Path | str | None = None) -> Path:
+    data = build_pdf_bytes(conn, radar_db=radar_db)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(data)

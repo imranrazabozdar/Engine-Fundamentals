@@ -1228,3 +1228,207 @@ def test_shadow_alerts_flag_rugs_and_flips(tmp_path):
     alerts = {a["token_address"]: a for a in report_pdf.shadow_alerts(conn)}
     assert set(alerts) == {"0xR", "0xT"}
     assert alerts["0xR"]["rugged"] is True and alerts["0xT"]["flipped"] is True
+
+
+def _pdf_pages(data: bytes) -> int:
+    import re
+    return len(re.findall(rb"/Type\s*/Page(?!s)\b", data))
+
+
+# --- reset-demo -------------------------------------------------------------------------
+def test_reset_demo_removes_only_synthetic_rows(tmp_path):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "demo.db")
+    # synthetic: sample audit from a local file, demo flows, sim-curve without a token
+    db.save_audit(conn, {"address": "/tmp/sample_yield.sol", "chain": "local", "name": "sample",
+                         "is_verified": False, "risk_score": 60, "admin_privileges": {},
+                         "audited_at": 1})
+    db.save_flows(conn, "0xDEMOPROTOCOL", [{"date": "2026-01-01", "daily_inflow": 1,
+                                            "daily_outflow": 1, "net_flow": 0,
+                                            "cumulative_net": 0, "outflow_inflow_ratio": 1}])
+    db.save_curve(conn, {"token_address": None, "target_multiplier": 2.0,
+                         "required_inflow_usd": 1.0, "timestamp": 1})
+    # live: audit by address, a pool, a shadow observation, a live curve with a token
+    db.save_audit(conn, {"address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "chain": "eth",
+                         "name": "WETH9", "is_verified": True, "risk_score": 0,
+                         "admin_privileges": {}, "audited_at": 2})
+    db.save_pool(conn, {"token_address": "0xT", "chain": "base", "lp_usd": 40_000,
+                        "lp_to_mcap_ratio": 0.2, "checked_at": 3})
+    conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, observed_at)"
+                 " VALUES ('0xT','base','entry',1)")
+    db.save_curve(conn, {"token_address": "0xT", "target_multiplier": 2.0,
+                         "required_inflow_usd": 5.0, "timestamp": 2})
+    conn.commit()
+
+    dry = db.reset_demo(conn, dry_run=True)
+    assert dry == {"contract_audits": 1, "tvl_flows": 1, "curve_models": 1}
+    assert conn.execute("SELECT COUNT(*) FROM tvl_flows").fetchone()[0] == 1  # dry run deletes nothing
+
+    counts = db.reset_demo(conn)
+    assert counts == {"contract_audits": 1, "tvl_flows": 1, "curve_models": 1}
+    assert conn.execute("SELECT COUNT(*) FROM contract_audits WHERE address LIKE '0xC02%'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM contract_audits WHERE chain='local'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM tvl_flows").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM pool_metrics").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM shadow_observations").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM curve_models WHERE token_address='0xT'").fetchone()[0] == 1
+    assert db.reset_demo(conn) == {"contract_audits": 0, "tvl_flows": 0, "curve_models": 0}  # idempotent
+
+
+def test_reset_demo_cli_command_runs(tmp_path, monkeypatch, capsys):
+    from defi_risk import cli, db
+    real_connect = db.connect
+    monkeypatch.setattr(cli.db, "connect", lambda *a, **k: real_connect(tmp_path / "cli.db"))
+    assert cli.main(["reset-demo", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would remove" in out and "kept:" in out
+
+
+# --- opportunity radar -----------------------------------------------------------------
+from opportunity_radar import collectors as oc  # noqa: E402
+from opportunity_radar import db as odb  # noqa: E402
+from opportunity_radar import scorer as osc  # noqa: E402
+from opportunity_radar import cli as ocli  # noqa: E402
+
+NOW = 1_800_000_000
+
+
+def test_parse_polymarket_and_hn_shapes():
+    poly = oc.parse_polymarket([{"id": 7, "question": "Will X?", "slug": "x", "liquidityNum": 900,
+                                 "bestBid": 0.48, "bestAsk": 0.49, "createdAt": "2026-11-29T10:00:00Z"}])
+    assert poly[0]["source"] == "polymarket" and poly[0]["liquidity_usd"] == 900
+    assert poly[0]["spread"] == pytest.approx(0.01)
+    assert poly[0]["published_at"] == int(__import__("datetime").datetime(
+        2026, 11, 29, 10, tzinfo=__import__("datetime").timezone.utc).timestamp())
+    hn = oc.parse_hn({"hits": [{"objectID": "9", "title": "Show HN: tool", "points": 12,
+                                "created_at_i": NOW}, {"title": "no id"}]})
+    assert len(hn) == 1 and hn[0]["published_at"] == NOW and hn[0]["points"] == 12
+
+
+def test_parse_protocols_and_raises_skip_incomplete_rows():
+    prot = oc.parse_protocols([{"slug": "p", "name": "P", "listedAt": NOW, "tvl": None},
+                               {"name": "no slug"}])
+    assert [p["external_id"] for p in prot] == ["p"]
+    raises = oc.parse_raises({"raises": [{"name": "A", "amount": 5, "date": NOW,
+                                          "round": "Seed", "leadInvestors": ["Fund"]},
+                                         {"amount": 1}]})
+    assert len(raises) == 1 and raises[0]["has_lead"] is True and raises[0]["amount_musd"] == 5
+
+
+class _JsonResp:
+    def __init__(self, status=200, payload=None):
+        self.status_code = status
+        self._p = payload
+
+    def json(self):
+        if self._p is None:
+            raise ValueError("no json")
+        return self._p
+
+
+def test_get_json_maps_402_429_and_timeouts(monkeypatch):
+    monkeypatch.setattr(oc.requests, "get", lambda *a, **k: _JsonResp(402))
+    with pytest.raises(oc.CollectorError, match="402"):
+        oc._get_json("https://x")
+    monkeypatch.setattr(oc.requests, "get", lambda *a, **k: _JsonResp(429))
+    with pytest.raises(oc.CollectorError, match="429"):
+        oc._get_json("https://x")
+
+    def boom(*a, **k):
+        raise oc.requests.Timeout()
+    monkeypatch.setattr(oc.requests, "get", boom)
+    with pytest.raises(oc.CollectorError, match="timeout"):
+        oc._get_json("https://x")
+
+
+def test_collect_all_survives_a_failing_source():
+    def ok():
+        return [{"source": "hn_show", "external_id": "1", "title": "t"}]
+
+    def paid():
+        raise oc.CollectorError("HTTP 402")
+
+    def crash():
+        raise KeyError("shape changed")
+    items, status = oc.collect_all({"hn": ok, "raises": paid, "other": crash})
+    assert len(items) == 1
+    assert status["hn"].startswith("ok") and status["raises"] == "skipped: HTTP 402"
+    assert status["other"] == "skipped: KeyError"
+
+
+def test_dedupe_by_source_and_external_id(tmp_path):
+    conn = odb.connect(tmp_path / "opp.db")
+    item = {"source": "hn_show", "external_id": "42", "title": "Tool", "url": "u"}
+    assert odb.upsert(conn, item, 50.0, ["a"], now=NOW) is True
+    assert odb.upsert(conn, {**item, "title": "Tool v2"}, 55.0, ["b"], now=NOW + 60) is False
+    rows = conn.execute("SELECT * FROM opportunities").fetchall()
+    assert len(rows) == 1 and rows[0]["title"] == "Tool v2" and rows[0]["score"] == 55.0
+    assert rows[0]["first_seen"] == NOW and rows[0]["last_seen"] == NOW + 60
+    # same id from a different source is a different item
+    assert odb.upsert(conn, {**item, "source": "polymarket"}, 10.0, [], now=NOW) is True
+    assert conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 2
+
+
+def test_scorer_freshness_and_spam_and_bounds():
+    fresh = {"source": "hn_show", "title": "Show HN: free open source tool", "published_at": NOW - 3600,
+             "points": 20, "url": "u"}
+    old = {**fresh, "published_at": NOW - 30 * 86400}
+    s_fresh, _, _ = osc.score_item(fresh, NOW)
+    s_old, _, _ = osc.score_item(old, NOW)
+    assert s_fresh - s_old == pytest.approx(25)
+    assert s_fresh <= 100 and s_old >= 0
+
+    spam = {"source": "hn_show", "title": "Guaranteed ROI: deposit to unlock your bonus",
+            "published_at": NOW, "points": 999, "url": "u"}
+    score, reasons, flags = osc.score_item(spam, NOW)
+    assert score == 0 and flags == ["spam"]
+    assert osc.score_item({"source": "hn_show", "title": "Send ETH to receive a 100% return"}, NOW)[0] == 0
+
+
+def test_scorer_rewards_thin_polymarket_book_and_never_exceeds_100():
+    thin = {"source": "polymarket", "title": "Will the thing happen?", "liquidity_usd": 2_000,
+            "spread": 0.01, "published_at": NOW - 600}
+    s, reasons, _ = osc.score_item(thin, NOW)
+    assert s >= 25 and any("thin book" in r for r in reasons)
+    everything = {"source": "hn_show", "title": "free open source airdrop tool", "points": 500,
+                  "url": "u", "published_at": NOW}
+    # maximum reachable for a Show HN item under the current rules is 70; the 100 cap is a guard
+    assert osc.score_item(everything, NOW)[0] == 70
+
+
+def test_run_scan_flags_only_new_items_above_threshold(tmp_path):
+    conn = odb.connect(tmp_path / "scan.db")
+
+    def fetchers_for(items):
+        return {"hn": lambda: items}
+    hot = [{"source": "hn_show", "external_id": "1", "title": "Show HN: free open source tool",
+            "url": "u", "published_at": NOW, "points": 30}]
+    first = ocli.run_scan(60, fetchers=fetchers_for(hot), now=NOW, conn=conn)
+    assert len(first["net_new_qualifying"]) == 1
+    second = ocli.run_scan(60, fetchers=fetchers_for(hot), now=NOW + 60, conn=conn)
+    assert second["net_new_qualifying"] == []  # seen before, not net-new
+    assert conn.execute("SELECT COUNT(*) FROM opportunities").fetchone()[0] == 1
+
+
+def test_radar_items_missing_database_is_none_and_not_created(tmp_path):
+    from defi_risk import report_pdf
+    missing = tmp_path / "nope.db"
+    assert report_pdf.radar_items(missing, NOW) is None
+    assert not missing.exists()
+
+
+def test_combined_pdf_includes_radar_section(tmp_path):
+    from defi_risk import db, report_pdf
+    defi = db.connect(tmp_path / "defi.db")
+    radar_path = tmp_path / "radar.db"
+    rc = odb.connect(radar_path)
+    odb.upsert(rc, {"source": "hn_show", "external_id": "7", "title": "Show HN: free tool",
+                    "url": "https://example.com", "published_at": NOW}, 70.0, ["fresh"], now=NOW)
+    rc.close()
+    items = report_pdf.radar_items(radar_path, NOW)
+    assert items and items[0]["score"] == 70.0
+    with_radar = report_pdf.build_pdf_bytes(defi, generated_at=NOW, radar_db=radar_path)
+    without = report_pdf.build_pdf_bytes(defi, generated_at=NOW, radar_db=tmp_path / "none.db")
+    assert with_radar.startswith(b"%PDF-") and without.startswith(b"%PDF-")
+    assert _pdf_pages(with_radar) >= 1
+    assert len(with_radar) > len(without)  # the radar rows add content

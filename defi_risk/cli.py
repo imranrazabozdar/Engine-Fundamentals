@@ -330,6 +330,18 @@ def cmd_build_pdf(args) -> int:
     return 0
 
 
+def cmd_reset_demo(args) -> int:
+    conn = db.connect()
+    counts = db.reset_demo(conn, dry_run=args.dry_run)
+    verb = "would remove" if args.dry_run else "removed"
+    for table, n in counts.items():
+        print(f"{verb} {n} row(s) from {table}")
+    kept = {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+            for t in ("pool_metrics", "contract_audits", "shadow_observations")}
+    print("kept: " + ", ".join(f"{t} {n}" for t, n in kept.items()))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="defi_risk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -387,6 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
     sh = sub.add_parser("shadow-track", help="snapshot qualifying pools and re-check tracked ones")
     sh.add_argument("--json", action="store_true")
     sh.set_defaults(func=cmd_shadow)
+
+    rd = sub.add_parser("reset-demo", help="remove synthetic sample and demo rows")
+    rd.add_argument("--dry-run", action="store_true", help="report counts without deleting")
+    rd.set_defaults(func=cmd_reset_demo)
 
     ss = sub.add_parser("shadow-summary", help="forward efficacy metrics from shadow tracking")
     ss.add_argument("--json", action="store_true")

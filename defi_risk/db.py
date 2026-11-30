@@ -176,3 +176,37 @@ def save_curve(conn, rec: dict) -> None:
         (rec.get("token_address"), rec["target_multiplier"], rec.get("required_inflow_usd"),
          rec.get("simulated_exit_slippage_pct"), rec.get("timestamp", now())))
     conn.commit()
+
+
+# Known synthetic rows. Live scan records (pool_metrics, live contract_audits, shadow_observations)
+# are never matched by these rules.
+DEMO_FLOW_ADDRESSES = ("0xDEMOPROTOCOL", "0x4200000000000000000000000000000000000006")
+
+
+def reset_demo(conn: sqlite3.Connection, dry_run: bool = False) -> dict:
+    """Delete synthetic and sample rows. Returns the count removed per table.
+
+    Removed:
+      contract_audits  local sample files (chain 'local', or an address that is a file path)
+      tvl_flows        rows for the demo/sample addresses in DEMO_FLOW_ADDRESSES
+      curve_models     rows with no token address (sim-curve runs made without --token)
+    Kept: pool_metrics, live contract_audits, shadow_observations.
+    """
+    rules = {
+        "contract_audits": (
+            "chain = 'local' OR address LIKE '%/%' OR address LIKE '%.sol' OR address LIKE '%.json'",
+            ()),
+        "tvl_flows": (
+            f"protocol_address IN ({','.join('?' * len(DEMO_FLOW_ADDRESSES))})",
+            DEMO_FLOW_ADDRESSES),
+        "curve_models": ("token_address IS NULL", ()),
+    }
+    counts = {}
+    for table, (where, params) in rules.items():
+        n = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", params).fetchone()[0]
+        counts[table] = n
+        if not dry_run and n:
+            conn.execute(f"DELETE FROM {table} WHERE {where}", params)
+    if not dry_run:
+        conn.commit()
+    return counts
