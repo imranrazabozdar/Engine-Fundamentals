@@ -13,11 +13,43 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from pathlib import Path
 
 import requests
 
 from . import contract_auditor, curve_modeler, db, flow_sustainability, launch_scanner
+
+ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+
+
+def load_env_file(path: Path = ENV_FILE) -> int:
+    """Load KEY=VALUE lines from a .env file into os.environ, without overriding existing values.
+
+    Pure Python (no python-dotenv). Blank lines and lines starting with # are skipped, an
+    optional leading 'export ' is ignored, and matching single or double quotes around a value
+    are removed. Returns the number of variables newly set.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return 0
+    loaded = 0
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ.setdefault(key, value)
+            loaded += 1
+    return loaded
 
 
 def _dump(obj, as_json: bool) -> None:
@@ -282,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
+    load_env_file()
     args = build_parser().parse_args(argv)
     return args.func(args)
 

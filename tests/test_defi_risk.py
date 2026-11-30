@@ -1,6 +1,8 @@
 """Unit tests for the defi_risk module: static privilege detection, reserve-drain alerts,
 bonding-curve inflow and slippage math."""
 import math
+import os
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -392,3 +394,44 @@ def test_solana_concentration_zero_supply_raises(monkeypatch):
     monkeypatch.setattr(ls, "solana_rpc", fake_rpc)
     with pytest.raises(RuntimeError):
         ls.solana_concentration("Mint")
+
+
+# --- .env auto-loading --------------------------------------------------------------
+def test_load_env_file_sets_missing_keys_only(tmp_path, monkeypatch):
+    from defi_risk import cli
+
+    env = tmp_path / ".env"
+    env.write_text(
+        "# comment line\n"
+        "\n"
+        "ETHERSCAN_API_KEY=test-key-123\n"
+        'QUOTED="hello world"\n'
+        "export SINGLE='abc'\n"
+        "ALREADY_SET=from-file\n"
+        "not a valid line\n",
+        encoding="utf-8")
+    monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
+    monkeypatch.delenv("QUOTED", raising=False)
+    monkeypatch.delenv("SINGLE", raising=False)
+    monkeypatch.setenv("ALREADY_SET", "from-shell")
+
+    n = cli.load_env_file(env)
+
+    assert n == 3
+    assert os.environ["ETHERSCAN_API_KEY"] == "test-key-123"
+    assert os.environ["QUOTED"] == "hello world"
+    assert os.environ["SINGLE"] == "abc"
+    assert os.environ["ALREADY_SET"] == "from-shell"  # existing values win
+    assert cli.load_env_file(env) == 0  # idempotent
+
+
+def test_load_env_file_missing_file_is_noop(tmp_path):
+    from defi_risk import cli
+
+    assert cli.load_env_file(tmp_path / "nope.env") == 0
+
+
+def test_repo_env_is_gitignored():
+    root = Path(__file__).resolve().parents[1]
+    gi = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".env" in [line.strip() for line in gi]
