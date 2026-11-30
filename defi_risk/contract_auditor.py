@@ -394,6 +394,23 @@ def rpc_call(url: str, method: str, params: list):
     return out["result"]
 
 
+def rpc_batch(url: str, requests_list: list[tuple[str, list]]) -> list:
+    """One HTTP call carrying many JSON-RPC requests. Returns results in request order."""
+    body = [{"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+            for i, (m, p) in enumerate(requests_list)]
+    r = requests.post(url, json=body, timeout=TIMEOUT)
+    r.raise_for_status()
+    out = r.json()
+    by_id = {item["id"]: item for item in out}
+    results = []
+    for i in range(len(requests_list)):
+        item = by_id.get(i)
+        if item is None or "error" in item:
+            raise RuntimeError(f"rpc batch item {i}: {(item or {}).get('error')}")
+        results.append(item["result"])
+    return results
+
+
 def block_ranges(start: int, end: int, chunk: int) -> list[tuple[int, int]]:
     """Contiguous, non-overlapping inclusive [lo, hi] ranges covering start..end."""
     if chunk < 1:
@@ -406,9 +423,12 @@ def block_ranges(start: int, end: int, chunk: int) -> list[tuple[int, int]]:
     return out
 
 
+RPC_BATCH_SIZE = 100
+
+
 def fetch_logs_rpc(address: str, chain: str, days: float = 30, topics=("Deposit", "Withdrawal"),
                    rpc_url: str | None = None, chunk_blocks: int = RPC_CHUNK_BLOCKS,
-                   call=rpc_call) -> list[dict]:
+                   call=rpc_call, batch=rpc_batch) -> list[dict]:
     """eth_getLogs over the last `days`, in chunked block ranges.
 
     Chunks are halved on 'range too large' / 'limit' style errors and retried. Each log gets
@@ -440,12 +460,20 @@ def fetch_logs_rpc(address: str, chain: str, days: float = 30, topics=("Deposit"
                     continue
                 raise
             logs.extend(got)
+    needed = sorted({int(lg["blockNumber"], 16) for lg in logs})
+    if needed:
+        if batch is None:
+            for bn in needed:
+                blk = call(url, "eth_getBlockByNumber", [hex(bn), False])
+                block_ts[bn] = int(blk["timestamp"], 16)
+        else:
+            for i in range(0, len(needed), RPC_BATCH_SIZE):
+                part = needed[i:i + RPC_BATCH_SIZE]
+                blocks = batch(url, [("eth_getBlockByNumber", [hex(bn), False]) for bn in part])
+                for bn, blk in zip(part, blocks):
+                    block_ts[bn] = int(blk["timestamp"], 16)
     for lg in logs:
-        bn = int(lg["blockNumber"], 16)
-        if bn not in block_ts:
-            blk = call(url, "eth_getBlockByNumber", [hex(bn), False])
-            block_ts[bn] = int(blk["timestamp"], 16)
-        lg["timeStamp"] = hex(block_ts[bn])
+        lg["timeStamp"] = hex(block_ts[int(lg["blockNumber"], 16)])
     return logs
 
 

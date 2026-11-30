@@ -561,7 +561,7 @@ def _fake_rpc(latest=100_000, max_span=None, log_every=None):
 def test_fetch_logs_rpc_covers_range_without_gaps():
     call, calls = _fake_rpc(latest=100_000)
     ca.fetch_logs_rpc("0xprot", "base", days=0.1, topics=("Deposit",), rpc_url="http://x",
-                      chunk_blocks=100, call=call)
+                      chunk_blocks=100, call=call, batch=None)
     spans = sorted((lo, hi) for lo, hi, _ in calls)
     assert spans[0][0] == 100_000 - int(0.1 * 43200)
     assert spans[-1][1] == 100_000
@@ -573,7 +573,7 @@ def test_fetch_logs_rpc_covers_range_without_gaps():
 def test_fetch_logs_rpc_halves_ranges_on_range_error_and_finishes():
     call, calls = _fake_rpc(latest=10_000, max_span=200)
     logs = ca.fetch_logs_rpc("0xprot", "eth", days=0.05, topics=("Withdrawal",),
-                             rpc_url="http://x", chunk_blocks=2000, call=call)
+                             rpc_url="http://x", chunk_blocks=2000, call=call, batch=None)
     ok = [(lo, hi) for lo, hi, _ in calls]
     assert max(hi - lo + 1 for lo, hi in ok) <= 2000
     assert logs == []  # no matching events in this fake chain
@@ -583,7 +583,7 @@ def test_fetch_logs_rpc_halves_ranges_on_range_error_and_finishes():
 def test_fetch_logs_rpc_attaches_block_timestamps_and_decodes():
     call, _ = _fake_rpc(latest=5_000, log_every=500)
     raw = ca.fetch_logs_rpc("0xprot", "bsc", days=0.02, topics=("Deposit",),
-                            rpc_url="http://x", chunk_blocks=10_000, call=call)
+                            rpc_url="http://x", chunk_blocks=10_000, call=call, batch=None)
     assert raw, "expected some synthetic deposits"
     decoded = ca.decode_logs(raw)
     assert all(d["kind"] == "Deposit" for d in decoded)
@@ -713,3 +713,33 @@ def test_empty_database_report_renders(tmp_path):
     conn = db.connect(tmp_path / "empty.db")
     doc = report_html.build_html(conn)
     assert "no audits yet" in doc and "no pool checks yet" in doc and "no flow series" in doc
+
+
+def test_block_timestamps_use_batched_requests():
+    call, _ = _fake_rpc(latest=5_000, log_every=250)
+    batches = []
+
+    def fake_batch(url, reqs):
+        batches.append(len(reqs))
+        return [{"timestamp": hex(1_700_000_000 + int(p[0], 16))} for _, p in reqs]
+
+    raw = ca.fetch_logs_rpc("0xprot", "base", days=0.05, topics=("Deposit",),
+                            rpc_url="http://x", chunk_blocks=10_000, call=call, batch=fake_batch)
+    assert raw and batches
+    assert all(n <= ca.RPC_BATCH_SIZE for n in batches)
+    blocks = {int(lg["blockNumber"], 16) for lg in raw}
+    assert len(batches) == -(-len(blocks) // ca.RPC_BATCH_SIZE)  # one call per 100 blocks
+    assert all(int(lg["timeStamp"], 16) == 1_700_000_000 + int(lg["blockNumber"], 16) for lg in raw)
+
+
+def test_rpc_batch_reports_item_errors(monkeypatch):
+    class R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"id": 0, "result": "0x1"}, {"id": 1, "error": {"code": -32000, "message": "x"}}]
+
+    monkeypatch.setattr(ca.requests, "post", lambda url, json=None, timeout=None: R())
+    with pytest.raises(RuntimeError):
+        ca.rpc_batch("http://x", [("eth_blockNumber", []), ("eth_blockNumber", [])])
