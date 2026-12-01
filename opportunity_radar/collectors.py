@@ -94,7 +94,7 @@ def parse_protocols(payload) -> list[dict]:
                     "url_verified": project_url is not None,
                     "summary": (p.get("description") or "")[:300]
                     + f" | category: {p.get('category') or 'n/a'}",
-                    "published_at": listed, "tvl_usd": _f(p.get("tvl")),
+                    "published_at": listed, "listed_at": listed, "tvl_usd": _f(p.get("tvl")),
                     "category": p.get("category") or ""})
     return out
 

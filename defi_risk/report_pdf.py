@@ -31,6 +31,7 @@ EVM_CHAINS = ("eth", "base", "bsc")
 RADAR_DB = Path(__file__).resolve().parents[1] / "data" / "opportunity_radar.db"
 RADAR_WINDOW_DAYS = 7
 RADAR_TOP_N = 15
+PROTOCOL_MAX_AGE_DAYS = 14  # DefiLlama listings older than this never appear as new launches
 
 # Typographic characters mapped to plain ASCII before the Latin-1 fallback.
 _PUNCT = {
@@ -238,14 +239,23 @@ def radar_items(path: Path | str | None = None, now: int | None = None) -> list[
     since = now - RADAR_WINDOW_DAYS * 86400
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    if not {"listed_at", "item_json"} <= {r[1] for r in conn.execute("PRAGMA table_info(opportunities)")}:
+        # an older radar database: apply the schema change once, with a writable connection
+        conn.close()
+        from opportunity_radar import db as _odb
+        _odb.connect(path).close()
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
     try:
+        listed_cutoff = now - PROTOCOL_MAX_AGE_DAYS * 86400
         rows = conn.execute(
-            "SELECT source, external_id, title, url, score, published_at, reasons_json"
-            " FROM opportunities"
-            " WHERE last_seen >= ? AND score > 0 ORDER BY score DESC, published_at DESC LIMIT ?",
-            (since, RADAR_TOP_N)).fetchall()
-    except sqlite3.Error:
-        return None
+            "SELECT source, external_id, title, url, score, published_at, listed_at, item_json,"
+            " reasons_json FROM opportunities"
+            " WHERE last_seen >= ? AND score > 0 AND item_json IS NOT NULL"
+            "   AND NOT (source = 'defillama_protocols'"
+            "            AND COALESCE(listed_at, first_seen) < ?)"
+            " ORDER BY score DESC, published_at DESC",
+            (since, listed_cutoff)).fetchall()
     finally:
         conn.close()
     items = []
@@ -253,8 +263,21 @@ def radar_items(path: Path | str | None = None, now: int | None = None) -> list[
         item = dict(r)
         if not item.get("url") and item["source"] == "defillama_protocols":
             item["url"] = f"https://defillama.com/protocol/{item['external_id']}"
+        if item.get("item_json"):
+            # rescore with the current rules, so stored scores never go stale
+            from opportunity_radar import scorer as _sc
+            data = json.loads(item["item_json"])
+            score, _, flags = _sc.score_item(data, now)
+            if "spam" in flags:
+                continue
+            item["score"] = score
+            item["published_at"] = data.get("published_at")
+            item["listed_at"] = data.get("listed_at") or item.get("listed_at")
+        if item["score"] <= 0:
+            continue
         items.append(item)
-    return items
+    items.sort(key=lambda i: (-i["score"], -(i["published_at"] or 0)))
+    return items[:RADAR_TOP_N]
 
 
 class _Report(FPDF):
@@ -411,7 +434,9 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
         pdf.note(f"Items seen in the last {RADAR_WINDOW_DAYS} days, highest score first. Scores "
                  "are rule-based triage (freshness, low entry capital, verifiable funding or "
                  "liquidity). Spam-filtered items score 0. Not investment advice.")
-        rrows = [[f"{r['score']:.0f}", r["source"], _date(r["published_at"]),
+        rrows = [[f"{r['score']:.0f}", r["source"],
+                  _date(r["listed_at"] if r["source"] == "defillama_protocols" and r.get("listed_at")
+                        else r["published_at"]),
                   r["title"], r["url"] or "n/a"] for r in radar]
         pdf.table(["Score", "Source", "Date", "Title", "URL"], [14, 40, 22, 106, 90], rrows)
     return bytes(pdf.output())

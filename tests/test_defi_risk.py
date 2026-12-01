@@ -1427,7 +1427,10 @@ def test_combined_pdf_includes_radar_section(tmp_path):
                     "url": "https://example.com", "published_at": NOW}, 70.0, ["fresh"], now=NOW)
     rc.close()
     items = report_pdf.radar_items(radar_path, NOW)
-    assert items and items[0]["score"] == 70.0
+    from opportunity_radar import scorer as _sc
+    expected = _sc.score_item({"source": "hn_show", "title": "Show HN: free tool", "url": "https://example.com",
+                               "published_at": NOW}, NOW)[0]
+    assert items and items[0]["score"] == expected  # rescored with the current rules
     with_radar = report_pdf.build_pdf_bytes(defi, generated_at=NOW, radar_db=radar_path)
     without = report_pdf.build_pdf_bytes(defi, generated_at=NOW, radar_db=tmp_path / "none.db")
     assert with_radar.startswith(b"%PDF-") and without.startswith(b"%PDF-")
@@ -1842,3 +1845,98 @@ def test_protocol_without_verified_url_is_capped_below_verified_listings():
     assert s <= 40 and any("capped at 40" in r for r in reasons)
     verified_min = {**no_url, "tvl_usd": 5_000_000, "url_verified": True}  # freshness + URL only
     assert sc.score_item(verified_min, NOW)[0] > s
+
+
+# --- DefiLlama listing age in Section 5 ---------------------------------------------------
+def test_old_2025_protocol_excluded_even_when_last_seen_today_and_recent_one_kept(tmp_path):
+    from defi_risk import report_pdf as rp
+    path = tmp_path / "age.db"
+    now = 1_800_000_000                       # "today"
+    old_listed = now - 300 * 86400            # listed about 10 months ago (2025 style)
+    recent_listed = now - 3 * 86400           # listed 3 days ago
+    rc = odb.connect(path)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "old-proto",
+                    "title": "New protocol listed: Old", "url": "https://old.example",
+                    "published_at": old_listed, "listed_at": old_listed}, 60.0, [], now=now)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "new-proto",
+                    "title": "New protocol listed: New", "url": "https://new.example",
+                    "published_at": recent_listed, "listed_at": recent_listed}, 55.0, [], now=now)
+    # both were refreshed by today's scan, so last_seen is today for both
+    assert rc.execute("SELECT COUNT(*) FROM opportunities WHERE last_seen = ?", (now,)).fetchone()[0] == 2
+    rc.close()
+    titles = [i["title"] for i in rp.radar_items(path, now)]
+    assert "New protocol listed: New" in titles
+    assert "New protocol listed: Old" not in titles
+
+
+def test_listed_at_is_stored_from_listedat_and_not_overwritten_by_later_scans(tmp_path):
+    path = tmp_path / "listed.db"
+    t0, t1 = 1_800_000_000 - 9 * 86400, 1_800_000_000
+    rc = odb.connect(path)
+    item = {"source": "defillama_protocols", "external_id": "p1", "title": "New protocol listed: P",
+            "url": "https://p.example", "published_at": t0, "listed_at": t0}
+    odb.upsert(rc, item, 50.0, [], now=t0 + 60)
+    odb.upsert(rc, {**item, "listed_at": t0 + 999}, 50.0, [], now=t1)   # later scan, different value
+    row = rc.execute("SELECT listed_at, last_seen FROM opportunities WHERE external_id='p1'").fetchone()
+    assert row["listed_at"] == t0 and row["last_seen"] == t1
+
+
+def test_listed_at_falls_back_to_first_seen_when_listedat_missing(tmp_path):
+    path = tmp_path / "fallback.db"
+    now = 1_800_000_000
+    rc = odb.connect(path)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "nolist",
+                    "title": "New protocol listed: N", "url": None, "published_at": None,
+                    "listed_at": None}, 30.0, [], now=now)
+    assert rc.execute("SELECT listed_at FROM opportunities WHERE external_id='nolist'").fetchone()[0] == now
+
+
+def test_migration_backfills_listed_at_from_published_at_for_old_rows(tmp_path):
+    import sqlite3
+    path = tmp_path / "old_radar.db"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE opportunities (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,"
+              " external_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT, summary TEXT,"
+              " published_at INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,"
+              " score REAL, reasons_json TEXT, UNIQUE (source, external_id))")
+    c.execute("INSERT INTO opportunities (source, external_id, title, published_at, first_seen, last_seen)"
+              " VALUES ('defillama_protocols','old','t',1000,1,1)")
+    c.commit()
+    c.close()
+    rc = odb.connect(path)
+    assert rc.execute("SELECT listed_at FROM opportunities WHERE external_id='old'").fetchone()[0] == 1000
+
+
+def test_collector_parses_listedat_into_listed_at():
+    from opportunity_radar import collectors as oc
+    out = oc.parse_protocols([{"slug": "s", "name": "S", "listedAt": 1_799_000_000, "tvl": 5}])
+    assert out[0]["listed_at"] == 1_799_000_000
+    out2 = oc.parse_protocols([{"slug": "t", "name": "T"}])
+    assert out2[0]["listed_at"] is None
+
+
+def test_radar_read_migrates_an_old_database_instead_of_reporting_not_run(tmp_path):
+    import sqlite3
+    from defi_risk import report_pdf as rp
+    path = tmp_path / "legacy.db"
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE opportunities (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL,"
+              " external_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT, summary TEXT,"
+              " published_at INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,"
+              " score REAL, reasons_json TEXT, UNIQUE (source, external_id))")
+    now = 1_800_000_000
+    c.execute("INSERT INTO opportunities (source, external_id, title, url, published_at, first_seen,"
+              " last_seen, score) VALUES ('hn_show','1','Show HN: DeFi tool','u',?,?,?,60)",
+              (now, now, now))
+    c.commit()
+    c.close()
+    items = rp.radar_items(path, now)
+    assert items == []  # legacy row has no item data, so it is not shown with a stale score
+    c = sqlite3.connect(path)
+    c.execute("UPDATE opportunities SET item_json=? WHERE external_id='1'",
+              ('{"source": "hn_show", "external_id": "1", "title": "Show HN: DeFi tool", "url": "u",'
+               ' "published_at": %d}' % now,))
+    c.commit()
+    c.close()
+    items = rp.radar_items(path, now)
+    assert items and items[0]["title"] == "Show HN: DeFi tool"
