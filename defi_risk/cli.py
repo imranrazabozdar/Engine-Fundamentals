@@ -332,14 +332,16 @@ def cmd_build_pdf(args) -> int:
     stats = report_pdf.snapshot_stats(conn)
     print(f"  pools {stats['pools_total']} (qualifying {stats['pools_qualifying']})  "
           f"audits {stats['audits']}  shadow alerts {len(stats['alerts'])}")
-    if args.email or args.always_email:
-        emailer.send_summary_if_due(
-            subject="DeFi risk report",
-            lines=[f"Qualifying pools: {stats['pools_qualifying']}",
-                   f"Shadow alerts: {len(stats['alerts'])}",
-                   f"Contract audits: {stats['audits']}"],
-            attachment=out,
-            due=args.always_email or len(stats["alerts"]) > 0)
+    if args.no_email:
+        print("Email not sent (--no-email)")
+        return 0
+    wanted = args.email or args.always_email or emailer.credentials_present()
+    if not wanted:
+        print("Email not sent (no --email and SMTP credentials not configured)")
+        return 0
+    launches = [r for r in (report_pdf.radar_items(None) or [])
+                if r["source"] == "defillama_protocols"]
+    emailer.send_digest(out, stats, launches)
     return 0
 
 
@@ -423,8 +425,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     pdf = sub.add_parser("build-pdf", help="write a multi-section PDF report")
     pdf.add_argument("--out", default=str(ROOT_DATA / "defi_risk_report.pdf"))
-    pdf.add_argument("--email", action="store_true", help="email when shadow alerts trigger")
-    pdf.add_argument("--always-email", action="store_true", help="email on every run")
+    pdf.add_argument("--email", action="store_true", help="email the PDF digest")
+    pdf.add_argument("--always-email", action="store_true", help="email the PDF digest (alias of --email)")
+    pdf.add_argument("--no-email", action="store_true", help="never send email, even when configured")
     pdf.set_defaults(func=cmd_build_pdf)
 
     rp = sub.add_parser("build-report", help="write a self-contained HTML dashboard")

@@ -1940,3 +1940,102 @@ def test_radar_read_migrates_an_old_database_instead_of_reporting_not_run(tmp_pa
     c.close()
     items = rp.radar_items(path, now)
     assert items and items[0]["title"] == "Show HN: DeFi tool"
+
+
+# --- PDF digest email (mocked SMTP) ---------------------------------------------------------
+def _digest_env(monkeypatch, digest_to=None):
+    monkeypatch.setenv("SMTP_USER", "sender.digest@example.invalid")
+    monkeypatch.setenv("SMTP_PASS", "digest-pass-xyz")
+    monkeypatch.delenv("SMTP_APP_PASSWORD", raising=False)
+    monkeypatch.delenv("ALERT_EMAIL_TO", raising=False)
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.delenv("SMTP_PORT", raising=False)
+    if digest_to is None:
+        monkeypatch.delenv("DIGEST_TO", raising=False)
+    else:
+        monkeypatch.setenv("DIGEST_TO", digest_to)
+
+
+def test_digest_defaults_and_overrides(monkeypatch):
+    from defi_risk import emailer
+    _digest_env(monkeypatch)
+    cfg = emailer.smtp_config()
+    assert cfg["host"] == "smtp.gmail.com" and cfg["port"] == 465
+    assert cfg["to"] == "sender.digest@example.invalid"          # DIGEST_TO defaults to SMTP_USER
+    _digest_env(monkeypatch, digest_to="reader.digest@example.invalid")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    cfg = emailer.smtp_config()
+    assert cfg["to"] == "reader.digest@example.invalid" and cfg["port"] == 587
+
+
+def test_digest_subject_format():
+    from defi_risk import emailer
+    assert emailer.digest_subject(1_800_000_000) == "DeFi Risk Report — 2027-01-15 08:00 UTC"
+
+
+def test_digest_sends_pdf_attachment_and_summary(monkeypatch, tmp_path, capsys):
+    from defi_risk import emailer
+    _digest_env(monkeypatch)
+    pdf = tmp_path / "defi_risk_report.pdf"
+    payload = b"%PDF-1.4\n% digest payload\n%%EOF\n"
+    pdf.write_bytes(payload)
+    _FakeSMTP.instances = []
+    _FakeSMTP.fail_with = None
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", _FakeSMTP)
+    stats = {"pools_qualifying": 3, "high_risk_audits": 1, "alerts": [], "active_pools": 2,
+             "drained_pools": 1, "shadow": {}}
+    launches = [{"title": "New protocol listed: Alpha", "url": "https://alpha.example"}]
+    status = emailer.send_digest(pdf, stats, launches, now=1_800_000_000)
+    assert status == "Email alert sent"
+    msg = _FakeSMTP.instances[0].sent[0]
+    assert msg["Subject"] == "DeFi Risk Report — 2027-01-15 08:00 UTC"
+    atts = list(msg.iter_attachments())
+    assert len(atts) == 1
+    assert atts[0].get_content_type() == "application/pdf"
+    assert atts[0].get_filename() == "defi_risk_report.pdf"
+    assert atts[0].get_payload(decode=True) == payload
+    body = msg.get_body(preferencelist=("plain",)).get_content()
+    assert "Qualifying pools: 3" in body and "1 drained" in body and "Alpha" in body
+    out, err = capsys.readouterr()
+    assert "sender.digest" not in out + err and "digest-pass-xyz" not in out + err
+
+
+def test_digest_skipped_without_credentials(monkeypatch, tmp_path, capsys):
+    from defi_risk import emailer
+    for k in ("SMTP_USER", "SMTP_PASS", "SMTP_APP_PASSWORD", "ALERT_EMAIL_TO", "DIGEST_TO"):
+        monkeypatch.delenv(k, raising=False)
+    _FakeSMTP.instances = []
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", _FakeSMTP)
+    status = emailer.send_digest(tmp_path / "x.pdf", {"pools_qualifying": 0, "high_risk_audits": 0,
+                                                      "alerts": [], "shadow": {}}, [])
+    assert status == "Email skipped (SMTP not configured)"
+    assert _FakeSMTP.instances == []
+
+
+def test_cli_no_email_overrides_configured_credentials(monkeypatch, tmp_path, capsys):
+    from defi_risk import cli, db, emailer
+    _digest_env(monkeypatch)
+    real_connect = db.connect
+    monkeypatch.setattr(cli.db, "connect", lambda *a, **k: real_connect(tmp_path / "ne.db"))
+    _FakeSMTP.instances = []
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", _FakeSMTP)
+    out = tmp_path / "r.pdf"
+    assert cli.main(["build-pdf", "--out", str(out), "--no-email"]) == 0
+    assert _FakeSMTP.instances == []
+    assert "Email not sent (--no-email)" in capsys.readouterr().out
+    assert out.read_bytes()[:5] == b"%PDF-"
+
+
+def test_cli_sends_digest_when_credentials_present(monkeypatch, tmp_path, capsys):
+    from defi_risk import cli, db, emailer
+    _digest_env(monkeypatch)
+    real_connect = db.connect
+    monkeypatch.setattr(cli.db, "connect", lambda *a, **k: real_connect(tmp_path / "cs.db"))
+    _FakeSMTP.instances = []
+    _FakeSMTP.fail_with = None
+    monkeypatch.setattr(emailer.smtplib, "SMTP_SSL", _FakeSMTP)
+    assert cli.main(["build-pdf", "--out", str(tmp_path / "r2.pdf")]) == 0
+    assert len(_FakeSMTP.instances) == 1
+    msg = _FakeSMTP.instances[0].sent[0]
+    assert msg["Subject"].startswith("DeFi Risk Report — ")
+    assert [a.get_filename() for a in msg.iter_attachments()] == ["r2.pdf"]

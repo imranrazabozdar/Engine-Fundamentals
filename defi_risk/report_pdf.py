@@ -224,6 +224,8 @@ def snapshot_stats(conn) -> dict:
         "high_risk_audits": sum(1 for a in audits if (a["risk_score"] or 0) > 50),
         "shadow": shadow.summary_metrics(conn),
         "alerts": shadow_alerts(conn),
+        "active_pools": sum(1 for v in shadow_latest_lp(conn).values() if v >= DRAINED_LP_PCT),
+        "drained_pools": sum(1 for v in shadow_latest_lp(conn).values() if v < DRAINED_LP_PCT),
     }
 
 

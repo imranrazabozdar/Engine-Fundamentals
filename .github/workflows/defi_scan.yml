@@ -61,10 +61,22 @@ jobs:
 
       - name: Build PDF and email it
         env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || '465' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
-          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
-        run: python -m defi_risk.cli build-pdf --out data/defi_risk_report.pdf --always-email
+          SMTP_PASS: ${{ secrets.SMTP_PASS || secrets.SMTP_APP_PASSWORD }}
+          DIGEST_TO: ${{ secrets.DIGEST_TO || secrets.ALERT_EMAIL_TO }}
+        run: python -m defi_risk.cli build-pdf --out data/defi_risk_report.pdf --email
+
+      # The PDF is uploaded as a workflow artifact, as requested. The database stays cached and
+      # is never uploaded.
+      - name: Upload report PDF
+        uses: actions/upload-artifact@v4
+        with:
+          name: defi-risk-report
+          path: data/defi_risk_report.pdf
+          retention-days: 14
+          if-no-files-found: warn
 
       # Save both databases under a unique key. The PDF and databases are never uploaded as
       # artifacts, and the job prints no secret values.
