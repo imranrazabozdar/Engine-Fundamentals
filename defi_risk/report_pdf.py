@@ -104,6 +104,69 @@ def pool_lifecycle(conn, now: int | None = None) -> dict:
     return out
 
 
+def na(v) -> str:
+    """Plain 'n/a' for missing values. Never a math-mode or escaped form."""
+    return "n/a" if v is None or v == "" else ascii_text(v)
+
+
+def abbrev_address(addr: str | None) -> str:
+    """0x8b6d64...7777 or GXjSWD...pump. The full address is kept in the database."""
+    if not addr:
+        return "n/a"
+    if len(addr) <= 14:
+        return ascii_text(addr)
+    head = addr[:8] if addr.lower().startswith("0x") else addr[:6]
+    return f"{head}...{addr[-4:]}"
+
+
+def controls_text(privileges_json: str | None) -> str:
+    """Admin control categories as readable words, e.g. 'upgradeable proxy, admin vault sweep'."""
+    try:
+        keys = sorted(json.loads(privileges_json or "{}").keys())
+    except ValueError:
+        keys = []
+    if not keys:
+        return "none listed"
+    return ", ".join(k.replace("_", " ") for k in keys)
+
+
+DRAINED_LP_PCT = 20.0
+
+
+def lp_kept_cell(latest_pct: float | None) -> str:
+    """LP kept from the latest shadow observation, matching Section 3."""
+    if latest_pct is None:
+        return "n/a"
+    text = f"{latest_pct:.2f}%"
+    return f"{text} (DRAINED)" if latest_pct < DRAINED_LP_PCT else text
+
+
+def section2_rows(pools: list[dict], lifecycle: dict, shadow_latest: dict) -> list[list[str]]:
+    """Rows for Section 2. Active pools first, drained pools (latest LP kept under 20%) last."""
+    keyed = []
+    for p in pools:
+        key = (p["token_address"], p["chain"])
+        latest = shadow_latest.get(key)
+        drained = latest is not None and latest < DRAINED_LP_PCT
+        row = [abbrev_address(p["token_address"]), na(p["chain"]), na(p["pool_type"]),
+               _num(p["lp_usd"]), _num(p["market_cap_usd"]),
+               "n/a" if p["lp_to_mcap_ratio"] is None else f"{p['lp_to_mcap_ratio']:.4f}",
+               _pct(p["sell_tax_pct"]),
+               "yes" if p["is_honeypot"] == 1 else ("no" if p["is_honeypot"] == 0 else "n/a"),
+               "yes" if p["is_mintable"] == 1 else ("no" if p["is_mintable"] == 0 else "n/a"),
+               lifecycle.get(key, {}).get("age", "n/a"),
+               lp_kept_cell(latest)]
+        keyed.append((drained, row))
+    keyed.sort(key=lambda item: item[0])  # stable sort: active first, drained last
+    return [row for _, row in keyed]
+
+
+def shadow_latest_lp(conn) -> dict:
+    """(token, chain) -> latest LP retention % from the shadow tracker (same source as Section 3)."""
+    return {(r["token_address"], r["chain"]): r["lp_retention_pct"]
+            for r in shadow.summary(conn) if r["lp_retention_pct"] is not None}
+
+
 def high_risk_warnings(qualifying_pools, audits, threshold: float = HIGH_RISK_SCORE) -> list[dict]:
     """Qualifying EVM tokens whose saved contract audit scores above `threshold`.
 
@@ -177,14 +240,21 @@ def radar_items(path: Path | str | None = None, now: int | None = None) -> list[
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(
-            "SELECT source, title, url, score, published_at, reasons_json FROM opportunities"
+            "SELECT source, external_id, title, url, score, published_at, reasons_json"
+            " FROM opportunities"
             " WHERE last_seen >= ? AND score > 0 ORDER BY score DESC, published_at DESC LIMIT ?",
             (since, RADAR_TOP_N)).fetchall()
     except sqlite3.Error:
         return None
     finally:
         conn.close()
-    return [dict(r) for r in rows]
+    items = []
+    for r in rows:
+        item = dict(r)
+        if not item.get("url") and item["source"] == "defillama_protocols":
+            item["url"] = f"https://defillama.com/protocol/{item['external_id']}"
+        items.append(item)
+    return items
 
 
 class _Report(FPDF):
@@ -219,11 +289,20 @@ class _Report(FPDF):
         self.multi_cell(0, 4, ascii_text(text, 600), new_x="LMARGIN", new_y="NEXT")
         self.set_font("Helvetica", "", 9)
 
+    def fit(self, text: str, width: float) -> str:
+        """Shorten text with '...' until it fits the cell (fpdf does not clip overflow)."""
+        text = str(text)
+        if self.get_string_width(text) <= width - 2:
+            return text
+        while text and self.get_string_width(text + "...") > width - 2:
+            text = text[:-1]
+        return text + "..."
+
     def _header_row(self, headers, widths):
         self.set_font("Helvetica", "B", 8)
         self.set_fill_color(230, 230, 230)
         for h, w in zip(headers, widths):
-            self.cell(w, 6, ascii_text(h, 30), border=1, fill=True)
+            self.cell(w, 6, self.fit(ascii_text(h, 60), w), border=1, fill=True)
         self.ln()
         self.set_font("Helvetica", "", 7.5)
 
@@ -240,7 +319,7 @@ class _Report(FPDF):
                 self.add_page()
                 self._header_row(headers, widths)
             for val, w in zip(row, widths):
-                self.cell(w, row_h, ascii_text(val, 80), border=1)
+                self.cell(w, row_h, self.fit(ascii_text(val, 200), w), border=1)
             self.ln()
 
 
@@ -279,25 +358,14 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
 
     # 2. Qualifying pools
     pdf.section("2. Qualifying pools")
-    rows, solana_unknown, qual = [], 0, []
+    qual = [dict(p) for p in _latest_pools(conn) if ls.reject_code(dict(p)) is None]
+    solana_unknown = sum(1 for p in qual if p["chain"] == "sol"
+                         and (p["sell_tax_pct"] is None or p["is_honeypot"] is None))
     life = pool_lifecycle(conn, generated_at)
-    for p in _latest_pools(conn):
-        if ls.reject_code(dict(p)) is not None:
-            continue
-        qual.append(dict(p))
-        if p["chain"] == "sol" and (p["sell_tax_pct"] is None or p["is_honeypot"] is None):
-            solana_unknown += 1
-        rows.append([p["token_address"], p["chain"], p["pool_type"] or "n/a",
-                     _num(p["lp_usd"]), _num(p["market_cap_usd"]),
-                     "n/a" if p["lp_to_mcap_ratio"] is None else f"{p['lp_to_mcap_ratio']:.4f}",
-                     _pct(p["sell_tax_pct"]),
-                     "yes" if p["is_honeypot"] == 1 else ("no" if p["is_honeypot"] == 0 else "n/a"),
-                     "yes" if p["is_mintable"] == 1 else ("no" if p["is_mintable"] == 0 else "n/a"),
-                     life.get((p["token_address"], p["chain"]), {}).get("age", "n/a"),
-                     life.get((p["token_address"], p["chain"]), {}).get("lp_kept", "n/a")])
+    rows = section2_rows(qual, life, shadow_latest_lp(conn))
     pdf.table(["Token", "Chain", "DEX", "LP USD", "Mkt cap USD", "LP/MCap", "Sell tax",
                "Honeypot", "Mintable", "Age", "LP kept"],
-              [60, 12, 24, 28, 32, 20, 20, 20, 20, 20, 20], rows[:60])
+              [44, 12, 22, 26, 28, 20, 18, 20, 20, 18, 34], rows[:60])
     for w in high_risk_warnings(qual, _latest_audits(conn)):
         pdf.note(warning_text(w))
     if solana_unknown:
@@ -327,11 +395,11 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
     crow = []
     for a in _latest_audits(conn):
         verified = "yes" if a["is_verified"] else ("no" if a["is_verified"] == 0 else "n/a")
-        crow.append([a["name"] or "unnamed", a["address"], a["chain"], verified,
-                     a["yield_mechanism"] or "n/a", _num(a["risk_score"]),
-                     a["admin_privileges_json"] or "{}"])
+        crow.append([na(a["name"] or "unnamed"), abbrev_address(a["address"]), na(a["chain"]),
+                     verified, na(a["yield_mechanism"]), _num(a["risk_score"]),
+                     controls_text(a["admin_privileges_json"])])
     pdf.table(["Name", "Address", "Chain", "Verified", "Yield mechanism", "Score", "Admin controls"],
-              [34, 64, 12, 16, 56, 12, 80], crow[:60])
+              [34, 40, 12, 16, 56, 12, 108], crow[:60])
 
     # 5. Top Global Opportunities ($0-$50 Radar)
     pdf.section("5. Top Global Opportunities ($0-$50 Radar)")

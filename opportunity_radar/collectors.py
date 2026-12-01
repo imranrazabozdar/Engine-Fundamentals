@@ -86,8 +86,12 @@ def parse_protocols(payload) -> list[dict]:
         if not slug or not name:
             continue
         listed = _to_ts(p.get("listedAt"))
+        project_url = p.get("url") if isinstance(p.get("url"), str) and p.get("url") else None
         out.append({"source": "defillama_protocols", "external_id": slug,
-                    "title": f"New protocol listed: {name}", "url": p.get("url"),
+                    "title": f"New protocol listed: {name}",
+                    # the source's own URL when it has one, otherwise the DefiLlama page
+                    "url": project_url or f"https://defillama.com/protocol/{slug}",
+                    "url_verified": project_url is not None,
                     "summary": (p.get("description") or "")[:300]
                     + f" | category: {p.get('category') or 'n/a'}",
                     "published_at": listed, "tvl_usd": _f(p.get("tvl")),

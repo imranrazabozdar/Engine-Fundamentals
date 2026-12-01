@@ -1391,7 +1391,7 @@ def test_scorer_rewards_thin_polymarket_book_and_never_exceeds_100():
             "spread": 0.01, "published_at": NOW - 600}
     s, reasons, _ = osc.score_item(thin, NOW)
     assert s >= 25 and any("thin book" in r for r in reasons)
-    everything = {"source": "hn_show", "title": "free open source airdrop tool", "points": 500,
+    everything = {"source": "hn_show", "title": "defi free open source airdrop tool", "points": 500,
                   "url": "u", "published_at": NOW}
     # maximum reachable for a Show HN item under the current rules is 70; the 100 cap is a guard
     assert osc.score_item(everything, NOW)[0] == 70
@@ -1402,7 +1402,7 @@ def test_run_scan_flags_only_new_items_above_threshold(tmp_path):
 
     def fetchers_for(items):
         return {"hn": lambda: items}
-    hot = [{"source": "hn_show", "external_id": "1", "title": "Show HN: free open source tool",
+    hot = [{"source": "hn_show", "external_id": "1", "title": "Show HN: free open source DeFi tool",
             "url": "u", "published_at": NOW, "points": 30}]
     first = ocli.run_scan(60, fetchers=fetchers_for(hot), now=NOW, conn=conn)
     assert len(first["net_new_qualifying"]) == 1
@@ -1721,3 +1721,124 @@ def test_section2_table_shows_age_and_lp_kept_columns(tmp_path):
     assert rows[(tok, "base")]["age"] == "28h" and rows[(tok, "base")]["lp_kept"] == "90%"
     data = rp.build_pdf_bytes(conn, generated_at=now, radar_db=tmp_path / "none.db")
     assert data.startswith(b"%PDF-") and _pdf_pages(data) >= 1
+
+
+# --- PDF fixes: Section 2 LP kept from shadow, cells, n/a, Section 4 ---------------------
+def test_section2_lp_kept_reflects_post_entry_shadow_drop(tmp_path):
+    from defi_risk import db, report_pdf as rp
+    conn = db.connect(tmp_path / "lpk.db")
+    tok = "0x" + "a" * 40
+    _pool(conn, tok, lp=100_000, mcap=500_000)  # first snapshot: LP 100k
+    conn.execute("UPDATE pool_metrics SET chain='base' WHERE token_address=?", (tok,))
+    conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, observed_at, price_usd, lp_usd)"
+                 " VALUES (?,?,?,?,?,?)", (tok, "base", "entry", 1, 1.0, 100_000))
+    eid = conn.execute("SELECT id FROM shadow_observations WHERE token_address=?", (tok,)).fetchone()[0]
+    conn.execute("INSERT INTO shadow_observations (token_address, chain, kind, ref_id, observed_at, price_usd,"
+                 " lp_usd, lp_retention_pct) VALUES (?,?,?,?,?,?,?,?)",
+                 (tok, "base", "followup", eid, 2, 0.5, 10_240, 10.24))
+    conn.commit()
+    latest = rp.shadow_latest_lp(conn)
+    assert latest[(tok, "base")] == pytest.approx(10.24)
+    pool = dict(conn.execute("SELECT * FROM pool_metrics WHERE token_address=?", (tok,)).fetchone())
+    row = rp.section2_rows([pool], {}, latest)[0]
+    assert row[10] == "10.24% (DRAINED)"                 # not the 100% entry value
+    assert "10.24%" in rp.lp_kept_cell(10.24) and rp.lp_kept_cell(None) == "n/a"
+
+
+def test_section2_drained_pools_sort_last_and_active_stay_first():
+    from defi_risk import report_pdf as rp
+    base = {"lp_usd": 1, "market_cap_usd": 1, "lp_to_mcap_ratio": 0.1, "sell_tax_pct": 1.0,
+            "is_honeypot": 0, "is_mintable": 0, "pool_type": "uniswap", "chain": "base"}
+    pools = [{**base, "token_address": "0x" + "1" * 40},   # drained
+             {**base, "token_address": "0x" + "2" * 40},   # active
+             {**base, "token_address": "0x" + "3" * 40}]   # no shadow data
+    latest = {("0x" + "1" * 40, "base"): 5.0, ("0x" + "2" * 40, "base"): 90.0}
+    rows = rp.section2_rows(pools, {}, latest)
+    assert rows[0][0].startswith("0x2") and rows[-1][0].startswith("0x1")
+    assert rows[-1][10] == "5.00% (DRAINED)"
+
+
+def test_section2_token_and_chain_are_separate_cells_with_plain_na():
+    from defi_risk import report_pdf as rp
+    sol = {"token_address": "GXjSWDoMQkDEbhon9ALxz8chUUsVKg3x8V3NajjDpump", "chain": "sol",
+           "pool_type": None, "lp_usd": None, "market_cap_usd": None, "lp_to_mcap_ratio": None,
+           "sell_tax_pct": None, "is_honeypot": None, "is_mintable": None}
+    row = rp.section2_rows([sol], {}, {})[0]
+    assert row[0] == "GXjSWD...pump" and row[1] == "sol"          # token and chain never merged
+    assert "$" not in " ".join(row) and "\\\\" not in " ".join(row)
+    assert row[2] == "n/a" and row[6] == "n/a" and row[7] == "n/a" and row[8] == "n/a"
+    assert rp.abbrev_address("0x8b6d64ab9c1f0000000000000000000000007777") == "0x8b6d64...7777"
+
+
+def test_fit_text_never_overflows_its_cell():
+    from defi_risk import report_pdf as rp
+    pdf = rp._Report(orientation="L", format="A4")
+    pdf.add_page()
+    pdf.set_font("Helvetica", "", 7.5)
+    long = "upgradeable proxy, admin vault sweep, owner gated functions, " * 3
+    fitted = pdf.fit(long, 40)
+    assert fitted.endswith("...") and pdf.get_string_width(fitted) <= 40
+    assert pdf.fit("short", 40) == "short"
+
+
+def test_controls_text_reads_cleanly():
+    from defi_risk import report_pdf as rp
+    txt = rp.controls_text(json.dumps({"admin_vault_sweep": ["emergencyWithdraw"],
+                                       "upgradeable_proxy": ["delegatecall"]}))
+    assert txt == "admin vault sweep, upgradeable proxy"
+    assert rp.controls_text("{}") == "none listed" and rp.controls_text("not json") == "none listed"
+
+
+def test_radar_defillama_row_falls_back_to_defillama_page(tmp_path):
+    from defi_risk import report_pdf as rp
+    path = tmp_path / "radar_fb.db"
+    rc = odb.connect(path)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "some-slug",
+                    "title": "New protocol listed: Some", "url": None, "published_at": NOW},
+               40.0, [], now=NOW)
+    rc.close()
+    items = rp.radar_items(path, NOW)
+    assert items[0]["url"] == "https://defillama.com/protocol/some-slug"
+
+
+# --- scoring: URLs and relevance -----------------------------------------------------------
+def test_protocol_with_verified_url_outscores_one_without():
+    from opportunity_radar import scorer as sc
+    base = {"source": "defillama_protocols", "title": "New protocol listed: X", "summary": "",
+            "published_at": NOW, "tvl_usd": 500_000}
+    with_url = {**base, "url": "https://x.example", "url_verified": True}
+    without = {**base, "url": "https://defillama.com/protocol/x", "url_verified": False}
+    assert sc.score_item(with_url, NOW)[0] > sc.score_item(without, NOW)[0]
+
+
+def test_url_less_listing_with_unknown_tvl_gets_no_early_tvl_points():
+    from opportunity_radar import scorer as sc
+    unknown = {"source": "defillama_protocols", "title": "New protocol listed: Y", "summary": "",
+               "published_at": NOW, "tvl_usd": None, "url_verified": False}
+    s, reasons, _ = sc.score_item(unknown, NOW)
+    assert s == 25 and any("TVL unknown" in r for r in reasons)
+
+
+def test_non_defi_show_hn_items_do_not_tie_with_defi_items():
+    from opportunity_radar import scorer as sc
+    tools = ["Show HN: Battery limiter for macOS", "Show HN: Chart generator for Shadcn",
+             "Show HN: Note app with markdown", "Show HN: ROS2 robotics SDK"]
+    defi = "Show HN: Open-source DEX aggregator and swap router"
+    tool_scores = [sc.score_item({"source": "hn_show", "title": t, "summary": "", "published_at": NOW,
+                                  "points": 20, "url": "u"}, NOW)[0] for t in tools]
+    defi_score = sc.score_item({"source": "hn_show", "title": defi, "summary": "", "published_at": NOW,
+                                "points": 20, "url": "u"}, NOW)[0]
+    assert all(t < defi_score for t in tool_scores)
+    assert not any(t == 50 for t in tool_scores)
+    assert sc.is_relevant({"source": "hn_show", "title": defi, "summary": ""})
+    assert not sc.is_relevant({"source": "hn_show", "title": tools[0], "summary": ""})
+
+
+def test_protocol_without_verified_url_is_capped_below_verified_listings():
+    from opportunity_radar import scorer as sc
+    no_url = {"source": "defillama_protocols", "title": "New protocol listed: Z", "summary": "",
+              "published_at": NOW, "tvl_usd": 100_000, "url_verified": False}
+    s, reasons, _ = sc.score_item(no_url, NOW)
+    assert s <= 40 and any("capped at 40" in r for r in reasons)
+    verified_min = {**no_url, "tvl_usd": 5_000_000, "url_verified": True}  # freshness + URL only
+    assert sc.score_item(verified_min, NOW)[0] > s

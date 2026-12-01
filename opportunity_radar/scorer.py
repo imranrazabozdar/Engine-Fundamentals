@@ -13,6 +13,9 @@ Points:
       polymarket: +10 liquidity >= 1k USD
       hn_show: +10 at least 10 points, +5 link present
   early subsidy / airdrop wording: +10
+  relevance: Show HN items need DeFi, fintech or trading wording to earn any HN points
+  DefiLlama protocols: early-TVL points need a known TVL; +10 only for a project URL
+    supplied by the source (a DefiLlama fallback link earns nothing)
 Total is capped at 100. Items below the spam filter are never scored above 0.
 """
 from __future__ import annotations
@@ -28,8 +31,15 @@ SPAM_RE = re.compile(
     re.IGNORECASE,
 )
 FREE_RE = re.compile(r"\bfree\b|open[\s-]?source|no (signup|sign-up|credit card)", re.IGNORECASE)
+# DeFi, fintech and trading wording. Hacker News items without it get no relevance points.
+RELEVANT_RE = re.compile(
+    r"\bdefi\b|\bdex\b|\bamm\b|swap|yield|staking|lending|borrow|stablecoin|on-?chain|crypto|"
+    r"token|wallet|trading|trader|perp|liquidity|blockchain|web3|fintech|payments?|\bbank|broker|"
+    r"\bfx\b|forex|exchange|options|derivativ|rwa|vault|tvl",
+    re.IGNORECASE)
 SUBSIDY_RE = re.compile(r"airdrop|points program|rev[\s-]?share|revenue share|affiliate|"
                         r"incentive|rewards? program", re.IGNORECASE)
+NO_URL_PROTOCOL_CAP = 40
 FRESH_H = 48
 RECENT_H = 24 * 7
 
@@ -38,6 +48,13 @@ def spam_hit(item: dict) -> str | None:
     text = f"{item.get('title', '')} {item.get('summary', '')}"
     m = SPAM_RE.search(text)
     return m.group(0) if m else None
+
+
+def is_relevant(item: dict) -> bool:
+    """DeFi, fintech and trading items. DefiLlama and Polymarket are financial by definition."""
+    if item.get("source") in ("defillama_protocols", "defillama_raises", "polymarket"):
+        return True
+    return bool(RELEVANT_RE.search(f"{item.get('title', '')} {item.get('summary', '')}"))
 
 
 def score_item(item: dict, now: int | None = None) -> tuple[float, list[str], list[str]]:
@@ -65,17 +82,20 @@ def score_item(item: dict, now: int | None = None) -> tuple[float, list[str], li
 
     text = f"{item.get('title', '')} {item.get('summary', '')}"
     if src == "hn_show":
-        score += 10
-        reasons.append("developer tool shown on HN (+10)")
-        if FREE_RE.search(text):
+        if is_relevant(item):
             score += 10
-            reasons.append("free or open-source wording (+10)")
+            reasons.append("DeFi, fintech or trading tool shown on HN (+10)")
+            if FREE_RE.search(text):
+                score += 10
+                reasons.append("free or open-source wording (+10)")
+            if item.get("url"):
+                score += 5
+                reasons.append("link present (+5)")
+        else:
+            reasons.append("not DeFi, fintech or trading (no relevance points)")
         if (item.get("points") or 0) >= 10:
             score += 10
             reasons.append(f"{item.get('points')} points (+10)")
-        if item.get("url"):
-            score += 5
-            reasons.append("link present (+5)")
     elif src == "polymarket":
         liq = item.get("liquidity_usd")
         if liq is not None and liq < 25_000:
@@ -90,15 +110,19 @@ def score_item(item: dict, now: int | None = None) -> tuple[float, list[str], li
             reasons.append("liquidity >= 1k USD (+10)")
     elif src == "defillama_protocols":
         tvl = item.get("tvl_usd")
-        if tvl is None or tvl < 1_000_000:
+        if tvl is not None and tvl < 1_000_000:
             score += 15
             reasons.append("early TVL under 1M USD (+15)")
+        elif tvl is None:
+            reasons.append("TVL unknown (no early-TVL points)")
         if tvl and tvl > 0:
             score += 10
             reasons.append("TVL reported (+10)")
-        if item.get("url"):
-            score += 5
-            reasons.append("project link present (+5)")
+        if item.get("url_verified"):
+            score += 20
+            reasons.append("project URL supplied by source (+20)")
+        else:
+            reasons.append("no project URL: score capped at 40")
     elif src == "defillama_raises":
         if (item.get("amount_musd") or 0) > 0:
             score += 15
@@ -111,4 +135,6 @@ def score_item(item: dict, now: int | None = None) -> tuple[float, list[str], li
         score += 10
         reasons.append("early subsidy or airdrop wording (+10)")
 
+    if src == "defillama_protocols" and not item.get("url_verified"):
+        score = min(score, NO_URL_PROTOCOL_CAP)  # below any listing with a verified URL
     return float(min(score, 100)), reasons, []
