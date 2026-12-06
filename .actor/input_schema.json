@@ -12,14 +12,23 @@
       "maxItems": 25,
       "items": {
         "type": "object",
-        "required": ["chain", "address"],
+        "required": [
+          "chain",
+          "address"
+        ],
         "properties": {
           "chain": {
+            "title": "Chain",
             "type": "string",
-            "enum": ["eth", "base", "bsc"],
+            "enum": [
+              "eth",
+              "base",
+              "bsc"
+            ],
             "description": "eth = Ethereum, base = Base, bsc = BNB Smart Chain"
           },
           "address": {
+            "title": "Address",
             "type": "string",
             "pattern": "^0x[0-9a-fA-F]{40}$",
             "description": "Contract address, 0x followed by 40 hex characters"
@@ -27,7 +36,10 @@
         }
       },
       "prefill": [
-        { "chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" }
+        {
+          "chain": "eth",
+          "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+        }
       ]
     },
     "includeRawFindings": {
@@ -38,5 +50,7 @@
       "default": true
     }
   },
-  "required": ["contracts"]
+  "required": [
+    "contracts"
+  ]
 }

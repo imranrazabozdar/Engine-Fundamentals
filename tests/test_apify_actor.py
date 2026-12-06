@@ -179,6 +179,9 @@ def test_input_schema_follows_apify_spec():
         assert prop.get("editor") in ALLOWED_EDITORS[prop["type"]], f"{name}: editor invalid for type"
         assert "patternKey" not in prop and "patternValue" not in prop, f"{name}: deprecated key"
     contracts = schema["properties"]["contracts"]
+    for name, sub in contracts["items"]["properties"].items():
+        assert sub.get("title"), f"items.{name}: title required"
+        assert sub.get("description"), f"items.{name}: description required"
     assert contracts["editor"] == "json"
     assert contracts["minItems"] == 1 and contracts["maxItems"] == 25
     chains = set(contracts["items"]["properties"]["chain"]["enum"])
