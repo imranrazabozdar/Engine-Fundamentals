@@ -1,0 +1,11 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "DeFi Smart Contract Risk Audit Results",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Audit Results",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    }
+  }
+}

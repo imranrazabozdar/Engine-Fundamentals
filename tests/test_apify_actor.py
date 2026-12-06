@@ -213,3 +213,12 @@ def test_actor_and_dataset_manifests_follow_spec():
         assert view["display"]["component"] == "table"
         for fmt in view["display"].get("properties", {}).values():
             assert set(fmt) <= {"label", "format"}
+
+
+def test_output_schema_follows_apify_spec():
+    actor = json.loads((ACTOR_DIR / "actor.json").read_text())
+    assert actor["output"] == "./output_schema.json"
+    output = json.loads((ACTOR_DIR / actor["output"]).read_text())
+    assert output["actorOutputSchemaVersion"] == 1
+    assert output["title"]
+    assert output["properties"]["results"]["template"] == "{{links.apiDefaultDatasetUrl}}/items"
