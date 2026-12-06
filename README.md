@@ -76,7 +76,9 @@ Errors are returned as records rather than failing the whole run, so one bad add
 
 ## Running it
 
-The Actor needs an Etherscan API key, set as the `ETHERSCAN_API_KEY` environment variable or Apify secret. It is never returned in output or logs.
+The hosted Store Actor already includes a pre-configured Etherscan API key set by the publisher, so Store users do not need to supply their own. Runs made through the Store use that shared key, so heavy use may hit its rate limits.
+
+If you run the Actor yourself (for example, from source or a private copy), set your own key as the `ETHERSCAN_API_KEY` environment variable or Apify secret. The key is never returned in output or logs.
 
 ## Method
 
