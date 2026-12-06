@@ -124,3 +124,35 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
     assert all(KEY not in r["error"] for r in failed)
     rejected = [r for r in failed if r["chain"] == "polygon"]
     assert len(rejected) == 1
+
+
+def test_explorer_key_comes_from_environment_without_env_file(monkeypatch, tmp_path):
+    # Inside the Actor container there is no .env file; the key must come from the environment.
+    from defi_risk import env
+    assert env.load_env_file(tmp_path / "missing.env") == 0  # missing file is not an error
+    monkeypatch.setenv("ETHERSCAN_API_KEY", KEY)
+    seen = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"status": "1", "message": "OK", "result": [
+                {"SourceCode": "contract X {}", "ContractName": "X", "ABI": "[]"}]}
+
+    def fake_get(url, params=None, timeout=None):
+        seen["apikey"] = params["apikey"]
+        seen["chainid"] = params["chainid"]
+        return _Resp()
+
+    monkeypatch.setattr(contract_auditor.requests, "get", fake_get)
+    rep = contract_auditor.audit_contract(WETH, "base")
+    assert seen == {"apikey": KEY, "chainid": 8453}
+    assert rep["is_verified"] is True
+
+
+def test_missing_key_gives_clear_error(monkeypatch):
+    monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ETHERSCAN_API_KEY is not set"):
+        contract_auditor.audit_contract(WETH, "eth")
