@@ -156,3 +156,57 @@ def test_missing_key_gives_clear_error(monkeypatch):
     monkeypatch.delenv("ETHERSCAN_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="ETHERSCAN_API_KEY is not set"):
         contract_auditor.audit_contract(WETH, "eth")
+
+
+ACTOR_DIR = ROOT / ".actor"
+ALLOWED_EDITORS = {
+    "string": {"textfield", "textarea", "javascript", "python", "select", "datepicker", "fileupload", "hidden"},
+    "boolean": {"checkbox", "number", "hidden"},
+    "array": {"json", "requestListSources", "pseudoUrls", "globs", "keyValue", "stringList",
+              "fileupload", "select", "schemaBased", "hidden"},
+    "object": {"json", "proxy", "schemaBased", "hidden"},
+}
+
+
+def test_input_schema_follows_apify_spec():
+    schema = json.loads((ACTOR_DIR / "input_schema.json").read_text())
+    assert schema["type"] == "object" and schema["schemaVersion"] == 1
+    assert schema["title"]
+    for name, prop in schema["properties"].items():
+        assert prop.get("title"), f"{name}: title required"
+        assert prop.get("description"), f"{name}: description required"
+        assert prop["type"] in ALLOWED_EDITORS, f"{name}: unsupported type"
+        assert prop.get("editor") in ALLOWED_EDITORS[prop["type"]], f"{name}: editor invalid for type"
+        assert "patternKey" not in prop and "patternValue" not in prop, f"{name}: deprecated key"
+    contracts = schema["properties"]["contracts"]
+    assert contracts["editor"] == "json"
+    assert contracts["minItems"] == 1 and contracts["maxItems"] == 25
+    chains = set(contracts["items"]["properties"]["chain"]["enum"])
+    assert chains == set(contract_auditor.CHAINS)
+    for item in contracts["prefill"]:
+        assert item["chain"] in chains
+        assert ADDRESS_RE_TEST.match(item["address"])
+    assert schema["properties"]["includeRawFindings"]["editor"] == "checkbox"
+    assert schema["properties"]["includeRawFindings"]["default"] is True
+
+
+ADDRESS_RE_TEST = __import__("re").compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def test_actor_and_dataset_manifests_follow_spec():
+    actor = json.loads((ACTOR_DIR / "actor.json").read_text())
+    assert actor["actorSpecification"] == 1
+    assert actor["name"] and actor["version"]
+    assert (ACTOR_DIR / actor["input"]).is_file()
+    assert (ACTOR_DIR / actor["storages"]["dataset"]).is_file()
+    assert (ACTOR_DIR / actor["dockerfile"]).resolve().is_file()
+    dataset = json.loads((ACTOR_DIR / "dataset_schema.json").read_text())
+    assert dataset["actorSpecification"] == 1
+    assert isinstance(dataset["fields"], dict) and dataset["fields"]["type"] == "object"
+    assert dataset["views"]
+    for view in dataset["views"].values():
+        assert view["title"]
+        assert view["transformation"]["fields"]
+        assert view["display"]["component"] == "table"
+        for fmt in view["display"].get("properties", {}).values():
+            assert set(fmt) <= {"label", "format"}

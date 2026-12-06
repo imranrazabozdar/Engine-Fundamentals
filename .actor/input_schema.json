@@ -28,15 +28,13 @@
       },
       "prefill": [
         { "chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" }
-      ],
-      "default": [
-        { "chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" }
       ]
     },
     "includeRawFindings": {
       "title": "Include raw findings",
       "type": "boolean",
       "description": "Add a rawFindings object with the admin-control categories and function names found in each contract.",
+      "editor": "checkbox",
       "default": true
     }
   },
