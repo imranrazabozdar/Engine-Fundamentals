@@ -357,6 +357,21 @@ def cmd_reset_demo(args) -> int:
     return 0
 
 
+def cmd_headtohead(args) -> int:
+    from . import headtohead
+    try:
+        labels = headtohead.load_labels(args.labels)
+    except (OSError, ValueError) as e:
+        print(f"labels error: {e}", file=sys.stderr)
+        return 2
+    res = headtohead.run_head_to_head(labels)
+    if args.json:
+        _dump({k: v for k, v in res.items()}, True)
+        return 0
+    print(headtohead.format_report(res))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="defi_risk", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -406,6 +421,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--token", default=None, help="optional token address for the DB record")
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_curve)
+
+    hh = sub.add_parser("headtohead", help="compare scanner vs GoPlus on a labelled contract file")
+    hh.add_argument("--labels", required=True, help="JSON list of labelled contracts")
+    hh.add_argument("--json", action="store_true")
+    hh.set_defaults(func=cmd_headtohead)
 
     vb = sub.add_parser("validate-benchmark", help="replay known trap patterns through the detectors")
     vb.add_argument("--json", action="store_true")

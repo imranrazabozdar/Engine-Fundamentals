@@ -2039,3 +2039,95 @@ def test_cli_sends_digest_when_credentials_present(monkeypatch, tmp_path, capsys
     msg = _FakeSMTP.instances[0].sent[0]
     assert msg["Subject"].startswith("DeFi Risk Report — ")
     assert [a.get_filename() for a in msg.iter_attachments()] == ["r2.pdf"]
+
+
+# --- head-to-head harness (offline, mocked tools) -----------------------------------------
+def _lab(addr, label, chain="eth"):
+    return {"address": addr, "chain": chain, "label": label, "source": "https://example.invalid/report"}
+
+
+def test_load_labels_validates_entries(tmp_path):
+    from defi_risk import headtohead as h
+    good = tmp_path / "ok.json"
+    good.write_text(json.dumps([_lab("0x" + "1" * 40, "malicious")]), encoding="utf-8")
+    assert h.load_labels(good)[0]["label"] == "malicious"
+    for bad in ([{"address": "nope", "chain": "eth", "label": "benign", "source": "s"}],
+                [_lab("0x" + "1" * 40, "maybe")],
+                [{"address": "0x" + "1" * 40, "chain": "sol", "label": "benign", "source": "s"}],
+                [{"address": "0x" + "1" * 40, "chain": "eth", "label": "benign", "source": ""}]):
+        p = tmp_path / "bad.json"
+        p.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            h.load_labels(p)
+
+
+def test_labels_template_is_valid_format_and_not_a_real_claim():
+    from defi_risk import headtohead as h
+    entries = h.load_labels(h.LABELS_TEMPLATE)
+    assert entries and all("replace" in e["source"] for e in entries)
+
+
+def test_scanner_flag_threshold_and_unverified():
+    from defi_risk import headtohead as h
+    addr = "0x" + "2" * 40
+    flagged = h.scanner_flag(addr, "eth", lambda a, c: {"is_verified": True, "risk_score": 70})
+    assert flagged[0] is True
+    clean = h.scanner_flag(addr, "eth", lambda a, c: {"is_verified": True, "risk_score": 0})
+    assert clean[0] is False
+    unverified = h.scanner_flag(addr, "eth", lambda a, c: {"is_verified": False, "risk_score": 90})
+    assert unverified[0] is None
+    def boom(a, c):
+        raise RuntimeError("explorer down")
+    assert h.scanner_flag(addr, "eth", boom)[0] is None
+
+
+def test_goplus_flag_rules():
+    from defi_risk import headtohead as h
+    addr = "0x" + "3" * 40
+    assert h.goplus_flag(addr, "eth", lambda a, c: {"is_honeypot": 1})[0] is True
+    assert h.goplus_flag(addr, "eth", lambda a, c: {"sell_tax_pct": 12.0})[0] is True
+    assert h.goplus_flag(addr, "eth", lambda a, c: {"sell_tax_pct": 10.0, "is_honeypot": 0})[0] is False
+    assert h.goplus_flag(addr, "eth", lambda a, c: None)[0] is None
+
+
+def test_head_to_head_counts_and_no_result_handling():
+    from defi_risk import headtohead as h
+    labels = [_lab("0x" + "a" * 40, "malicious"), _lab("0x" + "b" * 40, "malicious"),
+              _lab("0x" + "c" * 40, "benign"), _lab("0x" + "d" * 40, "benign")]
+    verdict = {"a": (True, 80), "b": (False, 0), "c": (False, 0), "d": (True, 50)}
+    def scanner(addr, chain):
+        flagged, score = verdict[addr[2]]
+        return {"is_verified": True, "risk_score": score}
+    def goplus(addr, chain):
+        if addr[2] == "b":
+            return None  # GoPlus has no record: excluded from its metrics
+        return {"is_honeypot": 1} if addr[2] == "a" else {"sell_tax_pct": 0.0}
+    res = h.run_head_to_head(labels, scanner_fn=scanner, goplus_fn=goplus)
+    s, g = res["scanner"], res["goplus"]
+    assert (s["tp"], s["fn"], s["fp"], s["tn"]) == (1, 1, 1, 1)
+    assert s["precision"] == pytest.approx(0.5) and s["recall"] == pytest.approx(0.5)
+    assert (g["tp"], g["fn"], g["no_result"]) == (1, 0, 1)
+    assert g["recall"] == pytest.approx(1.0)
+    assert "both tools correct on 2" in h.format_report(res)
+
+
+def test_head_to_head_empty_and_report_text():
+    from defi_risk import headtohead as h
+    res = h.run_head_to_head([], scanner_fn=lambda a, c: None, goplus_fn=lambda a, c: None)
+    assert res["n"] == 0 and "nothing to compare" in h.format_report(res)
+
+
+def test_headtohead_cli_runs_on_a_labels_file(tmp_path, capsys):
+    from defi_risk import cli, headtohead as h
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps([_lab("0x" + "e" * 40, "benign")]), encoding="utf-8")
+    real = h.run_head_to_head
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(h, "run_head_to_head", lambda labels_, **k: real(
+        labels_, scanner_fn=lambda a, c: {"is_verified": True, "risk_score": 0},
+        goplus_fn=lambda a, c: {"sell_tax_pct": 0.0}))
+    try:
+        assert cli.main(["headtohead", "--labels", str(labels)]) == 0
+    finally:
+        monkey.undo()
+    assert "Head-to-head: 1 labelled contracts" in capsys.readouterr().out
