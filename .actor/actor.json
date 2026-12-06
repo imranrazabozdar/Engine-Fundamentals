@@ -1,0 +1,13 @@
+{
+  "actorSpecification": 1,
+  "name": "defi-contract-risk-auditor",
+  "title": "DeFi Contract Risk Auditor",
+  "description": "Static security triage for EVM smart contracts: admin-control flags, upgradeable proxy detection, and admin vault sweep detection, returned as a structured risk score.",
+  "version": "0.1",
+  "buildTag": "latest",
+  "dockerfile": "../Dockerfile",
+  "input": "./input_schema.json",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

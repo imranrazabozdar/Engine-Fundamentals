@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.env.*
+data
+*.db
+*.pdf
+archive
+tests
+opportunity_radar
+src/strategies
+__pycache__
+*.pyc
+.venv

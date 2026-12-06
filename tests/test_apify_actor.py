@@ -1,0 +1,126 @@
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("actor_main", ROOT / "src" / "main.py")
+actor_main = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(actor_main)
+
+from defi_risk import contract_auditor  # noqa: E402
+
+WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
+KEY = "test-explorer-key-not-real"
+
+
+def fake_report(score, privs, verified=True, name="Sample"):
+    return {"name": name, "is_verified": verified, "risk_score": score,
+            "yield_mechanism": "none_detected", "admin_privileges": privs,
+            "functions": ["pause", "rescueTokens"], "audited_at": 1700000000,
+            "address": WETH, "chain": "eth"}
+
+
+def test_risk_level_thresholds_match_report_thresholds():
+    assert actor_main.risk_level(0) == "low"
+    assert actor_main.risk_level(14.9) == "low"
+    assert actor_main.risk_level(15) == "medium"
+    assert actor_main.risk_level(50) == "medium"
+    assert actor_main.risk_level(50.1) == "high"
+
+
+def test_record_maps_flags_proxy_and_sweep():
+    rep = fake_report(55, {"upgradeable_proxy": ["delegatecall"],
+                           "admin_vault_sweep": ["rescueTokens"],
+                           "owner_gated_functions": 3,
+                           "bounded_fee_setters": ["setFee"]}, verified=False)
+    rec = actor_main.to_record(rep, "eth", WETH, include_raw=False)
+    assert rec["riskLevel"] == "high"
+    assert rec["flags"] == ["upgradeable_proxy", "admin_vault_sweep", "unverified_source"]
+    assert rec["isUpgradeableProxy"] is True
+    assert rec["hasAdminVaultSweep"] is True
+    assert "rawFindings" not in rec
+    assert rec["error"] is None
+    assert "Not investment advice" in rec["summary"]
+
+
+def test_clean_contract_has_no_flags():
+    rec = actor_main.to_record(fake_report(0, {}), "eth", WETH, include_raw=True)
+    assert rec["flags"] == [] and rec["isUpgradeableProxy"] is False
+    assert rec["hasAdminVaultSweep"] is False
+    assert rec["rawFindings"]["isVerified"] is True
+
+
+def test_validate_rejects_bad_chain_and_address():
+    valid, rejected = actor_main.validate([
+        {"chain": "eth", "address": WETH},
+        {"chain": "polygon", "address": WETH},
+        {"chain": "base", "address": "0x1234"},
+    ])
+    assert valid == [("eth", WETH)]
+    assert len(rejected) == 2
+    assert all(r["error"] for r in rejected)
+
+
+def test_validate_enforces_list_and_size_limits():
+    with pytest.raises(ValueError):
+        actor_main.validate([])
+    with pytest.raises(ValueError):
+        actor_main.validate([{"chain": "eth", "address": WETH}] * (actor_main.MAX_CONTRACTS + 1))
+
+
+def test_redact_removes_key():
+    assert KEY not in actor_main.redact(f"error at ...apikey={KEY}", KEY)
+
+
+def test_engine_rules_unchanged_by_wrapper():
+    # The Actor must not alter the engine's weights or thresholds.
+    assert contract_auditor.WEIGHTS["upgradeable_proxy"] == 20
+    assert contract_auditor.WEIGHTS["admin_vault_sweep"] == 20
+
+
+def test_dry_run_end_to_end(tmp_path, monkeypatch):
+    storage = tmp_path / "storage"
+    (storage / "key_value_stores" / "default").mkdir(parents=True)
+    (storage / "key_value_stores" / "default" / "INPUT.json").write_text(json.dumps({
+        "contracts": [
+            {"chain": "eth", "address": WETH},
+            {"chain": "base", "address": "0x0000000000000000000000000000000000000001"},
+            {"chain": "polygon", "address": WETH},
+        ],
+        "includeRawFindings": False,
+    }))
+    monkeypatch.setenv("APIFY_LOCAL_STORAGE_DIR", str(storage))
+    monkeypatch.setenv("ETHERSCAN_API_KEY", KEY)
+    monkeypatch.setattr(actor_main, "PACING_SECONDS", 0)
+
+    def fake_audit(address, chain, file=None, api_key=None):
+        assert api_key == KEY
+        if address.endswith("0001"):
+            raise RuntimeError(f"explorer error: NOTOK apikey={api_key}")
+        return fake_report(55, {"upgradeable_proxy": ["delegatecall"]}, name="WETH9")
+
+    monkeypatch.setattr(contract_auditor, "audit_contract", fake_audit)
+    with pytest.raises(SystemExit) as exit_info:  # the SDK exits the process after a run
+        asyncio.run(actor_main.main())
+    assert exit_info.value.code == 0
+
+    dataset_files = [f for f in (storage / "datasets" / "default").glob("*.json")
+                     if not f.name.startswith("__")]  # skip SDK metadata files
+    records = []
+    for f in dataset_files:
+        data = json.loads(f.read_text())
+        records.extend(data if isinstance(data, list) else [data])
+    assert len(records) == 3
+    by_addr = {r["address"]: r for r in records}
+    assert by_addr[WETH]["riskScore"] == 55
+    assert by_addr[WETH]["riskLevel"] == "high"
+    assert by_addr[WETH]["isUpgradeableProxy"] is True
+    assert "rawFindings" not in by_addr[WETH]
+    failed = [r for r in records if r["error"]]
+    assert len(failed) == 2
+    assert all(KEY not in r["error"] for r in failed)
+    rejected = [r for r in failed if r["chain"] == "polygon"]
+    assert len(rejected) == 1

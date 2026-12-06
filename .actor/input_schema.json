@@ -1,0 +1,44 @@
+{
+  "title": "Contracts to audit",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "contracts": {
+      "title": "Contracts",
+      "type": "array",
+      "description": "EVM contracts to triage. Source must be verified on the chain's explorer. Up to 25 per run.",
+      "editor": "json",
+      "minItems": 1,
+      "maxItems": 25,
+      "items": {
+        "type": "object",
+        "required": ["chain", "address"],
+        "properties": {
+          "chain": {
+            "type": "string",
+            "enum": ["eth", "base", "bsc"],
+            "description": "eth = Ethereum, base = Base, bsc = BNB Smart Chain"
+          },
+          "address": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{40}$",
+            "description": "Contract address, 0x followed by 40 hex characters"
+          }
+        }
+      },
+      "prefill": [
+        { "chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" }
+      ],
+      "default": [
+        { "chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2" }
+      ]
+    },
+    "includeRawFindings": {
+      "title": "Include raw findings",
+      "type": "boolean",
+      "description": "Add a rawFindings object with the admin-control categories and function names found in each contract.",
+      "default": true
+    }
+  },
+  "required": ["contracts"]
+}

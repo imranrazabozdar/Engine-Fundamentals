@@ -1,0 +1,41 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "type": "object",
+    "properties": {
+      "chain": { "type": "string", "description": "eth, base or bsc" },
+      "address": { "type": "string", "description": "Contract address as submitted" },
+      "riskScore": { "type": ["number", "null"], "description": "Static triage score 0-100. Not a rating." },
+      "riskLevel": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "low below 15, medium 15-50, high above 50" },
+      "flags": { "type": "array", "items": { "type": "string" }, "description": "Admin-control categories found, plus unverified_source if the source is not verified" },
+      "isUpgradeableProxy": { "type": ["boolean", "null"], "description": "True if upgrade or delegatecall patterns were found" },
+      "hasAdminVaultSweep": { "type": ["boolean", "null"], "description": "True if emergency withdraw, rescue or sweep functions were found" },
+      "summary": { "type": ["string", "null"] },
+      "auditedAt": { "type": "integer", "description": "Unix time of the audit" },
+      "error": { "type": ["string", "null"], "description": "Set when the contract could not be audited" },
+      "rawFindings": { "type": "object", "description": "Only when includeRawFindings is true" }
+    },
+    "required": ["chain", "address", "flags", "auditedAt", "error"]
+  },
+  "views": {
+    "overview": {
+      "title": "Risk overview",
+      "transformation": {
+        "fields": ["chain", "address", "riskScore", "riskLevel", "flags", "isUpgradeableProxy", "hasAdminVaultSweep", "error"]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "chain": { "format": "text" },
+          "address": { "format": "text" },
+          "riskScore": { "format": "number" },
+          "riskLevel": { "format": "text" },
+          "flags": { "format": "array" },
+          "isUpgradeableProxy": { "format": "boolean" },
+          "hasAdminVaultSweep": { "format": "boolean" },
+          "error": { "format": "text" }
+        }
+      }
+    }
+  }
+}
