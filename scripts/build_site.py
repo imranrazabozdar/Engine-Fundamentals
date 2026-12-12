@@ -99,6 +99,7 @@ def render(rows: list[dict], track: dict | None, now: datetime) -> str:
     return f"""<!doctype html>
 <html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
+<meta name="google-site-verification" content="vikWqYVILnaNch1yDNGXOXltP4XEO1XHIdTJ2DHkqsg">
 <title>Daily new token risk report</title>
 <meta name=description content="Today's new token pairs on Ethereum, BNB Chain, Base and Solana with honeypot, hidden owner and rug pull risk signals, plus a measured track record. Updated daily.">
 <script type="application/ld+json">{data}</script>
