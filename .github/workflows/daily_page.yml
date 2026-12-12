@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements.txt
+      - name: Google Trends snapshot (best-effort)
+        continue-on-error: true
+        run: python3 scripts/trends_job.py site/trends.json
       - name: Build page
         env:
           APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}   # optional; without it the page scores pairs live

@@ -5,3 +5,4 @@ numpy>=1.24
 fpdf2>=2.7
 apify>=3.0
 pillow>=10.0
+pytrends>=4.9
