@@ -1,0 +1,7 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "New pairs risk feed results",
+  "properties": {
+    "results": {"type": "string", "title": "Scored pairs", "template": "{{links.apiDefaultDatasetUrl}}/items"}
+  }
+}

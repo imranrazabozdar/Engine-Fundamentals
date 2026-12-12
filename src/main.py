@@ -117,7 +117,8 @@ def add_market(record: dict, market: dict) -> dict:
         "overallRiskLevel": market_signals.verdict(overall),
     })
     reasons = market.get("reasons", []) + [f.replace("_", " ") for f in market.get("flags", [])
-                                           if f not in ("holder_concentration", "lp_unlocked", "high_tax")]
+                                           if f not in ("holder_concentration", "lp_unlocked", "high_tax")
+        and f.replace("_", " ") not in " ".join(market.get("reasons", [])).lower()]
     if record.get("summary") and market.get("status") == "ok":
         lead = f"{record['overallRiskLevel'].upper()} {overall:.0f}/100"
         lead += (": " + "; ".join(reasons) + ". ") if reasons else ": no market red flags. "

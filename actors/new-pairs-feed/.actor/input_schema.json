@@ -1,0 +1,44 @@
+{
+  "title": "New pairs risk feed input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "chains": {
+      "title": "Chains",
+      "type": "array",
+      "description": "Chains to include: eth, bsc, base, sol.",
+      "editor": "json",
+      "prefill": ["eth", "bsc", "base", "sol"],
+      "default": ["eth", "bsc", "base", "sol"]
+    },
+    "maxTokens": {
+      "title": "New tokens per run",
+      "type": "integer",
+      "description": "Maximum number of newly listed tokens to score in this run.",
+      "editor": "number",
+      "minimum": 1,
+      "maximum": 50,
+      "prefill": 10,
+      "default": 10
+    },
+    "minLiquidityUsd": {
+      "title": "Minimum liquidity (USD)",
+      "type": "integer",
+      "description": "Skip pairs with less pool liquidity than this.",
+      "editor": "number",
+      "minimum": 0,
+      "prefill": 5000,
+      "default": 5000
+    },
+    "maxTrackedTokens": {
+      "title": "Tracked tokens to re-check",
+      "type": "integer",
+      "description": "Tokens seen on earlier runs (last 7 days) to re-check, so their outcome since first seen is reported. Schedule the Actor to build a track record.",
+      "editor": "number",
+      "minimum": 0,
+      "maximum": 50,
+      "prefill": 10,
+      "default": 10
+    }
+  }
+}

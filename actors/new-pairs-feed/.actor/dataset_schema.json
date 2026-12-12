@@ -1,0 +1,28 @@
+{
+  "actorSpecification": 1,
+  "fields": {},
+  "views": {
+    "overview": {
+      "title": "New pairs with risk and outcome",
+      "transformation": {"fields": ["riskLevel", "riskScore", "summary", "chain", "tokenAddress", "ageHours", "liquidityUsd", "holderConcentrationPct", "lpLockedPct", "outcome", "priceChangeSinceFirstSeenPct", "lpRetentionPct", "dexscreenerUrl"]},
+      "display": {
+        "component": "table",
+        "properties": {
+          "riskLevel": {"label": "Verdict", "format": "text"},
+          "riskScore": {"label": "Risk score", "format": "number"},
+          "summary": {"label": "Why", "format": "text"},
+          "chain": {"label": "Chain", "format": "text"},
+          "tokenAddress": {"label": "Token", "format": "text"},
+          "ageHours": {"label": "Pair age (h)", "format": "number"},
+          "liquidityUsd": {"label": "Liquidity $", "format": "number"},
+          "holderConcentrationPct": {"label": "Top 10 holders % (ex-pools)", "format": "number"},
+          "lpLockedPct": {"label": "LP locked %", "format": "number"},
+          "outcome": {"label": "Outcome since first seen", "format": "text"},
+          "priceChangeSinceFirstSeenPct": {"label": "Price change %", "format": "number"},
+          "lpRetentionPct": {"label": "LP retained %", "format": "number"},
+          "dexscreenerUrl": {"label": "Chart", "format": "link"}
+        }
+      }
+    }
+  }
+}

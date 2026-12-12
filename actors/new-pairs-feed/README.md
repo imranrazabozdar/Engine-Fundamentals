@@ -1,0 +1,42 @@
+# New Token Pairs Feed with Risk Score & Tracked Outcome
+
+**See new tokens and how risky they are, then see what actually happened to them.** Each run pulls the newest tokens listed on DexScreener for Ethereum, BNB Chain, Base and Solana, scores each one, and re-checks tokens it found on earlier runs so you can see their outcome since first seen.
+
+```text
+HIGH 55/100  bsc  hidden owner; owner can change balance
+  since first seen: liquidity removed (LP retained 3%)
+LOW 0/100    sol  no red flags found
+  since first seen: ok (price +12%, LP retained 96%)
+```
+
+## Why this feed
+
+- **Risk and outcome in one row.** Other feeds list new pairs, or score tokens. This one does both and then follows up, so a schedule builds your own measured track record.
+- **Honest holder concentration.** Top-10 share excludes DEX pools, locked holders and burn addresses; raw figures count the pool itself and make most new tokens look "98% held by whales".
+- **Outcome labels that separate a rug from a dump.** `liquidity_removed` means LP fell far more than the price explains; `price_collapse` means holders sold; a pool with ≥95% locked LP is never labelled a rug.
+- **Stablecoin-style issuer controls are context, not alarms.**
+
+## Input
+
+| Field | Default | Meaning |
+|---|---|---|
+| `chains` | all four | `eth`, `bsc`, `base`, `sol` |
+| `maxTokens` | 10 | New tokens scored per run (max 50) |
+| `minLiquidityUsd` | 5000 | Skip thinner pools |
+| `maxTrackedTokens` | 10 | Earlier tokens (last 7 days) re-checked per run |
+
+**Tip:** schedule it hourly. History is kept in a named key-value store in your account, so outcomes build up across runs.
+
+## Output
+
+One dataset row per token: `riskLevel`, `riskScore`, `summary`, `flags`, `reasons`, `holderConcentrationPct`, `lpLockedPct`, `buyTaxPct`, `sellTaxPct`, `issuerControls`, pair data (`pairAddress`, `dex`, `ageHours`, `priceUsd`, `liquidityUsd`, `marketCapUsd`), and tracking fields `firstSeenAt`, `priceChangeSinceFirstSeenPct`, `lpRetentionPct`, `outcome`, plus a `dexscreenerUrl` chart link.
+
+Outcome values: `ok`, `price_collapse`, `liquidity_removed`, `severe_drop`, `honeypot`, or empty on the first sighting.
+
+## Data sources
+
+DexScreener public API (new listings, pair data), GoPlus token security (EVM), RugCheck public summary and Solana RPC (Solana). Failed lookups are reported as `riskStatus: unknown` and never lower a score.
+
+## Not investment advice
+
+This is automated risk triage. A low score means fewer risk signals were found, not that a token is safe. Use it as one input to your own review.
