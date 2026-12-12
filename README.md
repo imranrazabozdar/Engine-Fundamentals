@@ -1,23 +1,51 @@
-# DeFi Contract Risk Auditor
+# Token & Contract Risk Scanner: Honeypots, Hidden Owners, Rug Signals
 
-Static security triage for EVM smart contracts, returned as structured JSON. It is built for developers, wallets, and AI agents that need a risk check before interacting with a contract.
+**Check a token before you touch it.** Paste up to 25 token or contract addresses on Ethereum, BNB Chain, Base or Solana and get back a clear verdict (low, medium or high), a 0–100 risk score and plain-English reasons, as structured JSON for people, bots and AI agents.
 
-**What it does:** fetches verified source from the chain's block explorer, scans it for admin-control patterns, and returns a 0–100 static triage score with flags for:
+```text
+HIGH 85/100  bsc 0xc85f…7777
+  • hidden owner
+  • owner can change holder balances
+  • source code: upgradeable proxy pattern
+```
+
+## Why this scanner
+
+Most token checkers show one data source. This one combines three independent views and reports where they disagree:
+
+| What we check | Why it matters |
+|---|---|
+| **Source code audit** of the verified contract | Finds admin powers: sweep or withdraw functions, mutable fees, pause switches, blacklists, upgradeable proxies |
+| **Live on-chain state** | Shows whether those powers can still be used: ownership renounced, minimal clone that can never be upgraded, proxy admin slots |
+| **Market behaviour signals** | Honeypot, hidden owner, owner can change balances, tax changes, unlocked LP, holder concentration |
+
+Design choices that keep results honest:
+
+- **Holder concentration excludes DEX pools, locked holders and burn addresses.** A raw top-10 figure counts the liquidity pool itself, which makes almost every new token look "98% held by whales".
+- **A heavy red flag is never hidden by a calm verdict.** A hidden owner or balance-changing owner always pushes the overall score up.
+- **Stablecoin issuer controls are context, not alarms.** USDC keeps mint and freeze authority by design; that is listed in `issuerControls`, not scored as critical.
+- **Failed lookups never lower a score.** If a data source is unavailable the result says `unknown` and keeps the stricter score.
+- **Interfaces are ignored.** Functions declared in imported interfaces (for example a DEX factory's `setFeeTo`) are not mistaken for the token's own admin functions.
+
+## Use cases
+
+- **Pre-trade check:** run one address before buying or approving a token.
+- **Launch screening:** score every new pair from your own feed and drop the high-risk ones.
+- **AI agents and bots:** a structured JSON verdict an agent can act on, with reasons it can quote.
+- **Wallet and dashboard warnings:** show users a risk badge with the reasons behind it.
+
+## Details
+
+The source audit fetches verified source from the chain's block explorer and flags:
 
 - upgradeable proxy patterns (`delegatecall`, upgrade functions, UUPS and transparent proxies)
 - admin vault sweep functions (emergency withdraw, rescue, or sweep functions that can move funds)
 - mutable fees, pause switches, address restrictions, and transaction limits
 - unverified source
 
-It then **checks the deployed contract on-chain**, because source code shows which admin functions exist but not who can use them today:
+The on-chain check reads `owner()` (renounced, wallet, contract, or none), detects EIP-1167 minimal clones and reads EIP-1967 proxy slots. The resulting `adjustedRiskScore` discounts only controls the chain shows nobody can use.
 
-- `owner()`: renounced, a wallet, a contract, or no owner function
-- EIP-1167 minimal clones, whose logic can never be upgraded
-- EIP-1967 proxy slots (implementation, admin, beacon)
-
-The result is a second score, `adjustedRiskScore`, which discounts only controls the chain shows nobody can use. If a lookup fails, the adjusted score equals the static score: a failed check never lowers it.
-
-**What it does not do:** it is not investment advice, not a rating, and not a guarantee that a contract is safe. It reads source code statically. It cannot see runtime behaviour, economic design, or off-chain control. A low score means the scanner found fewer patterns, not that the contract is free of risk. Use it as one input to a review.
+**What it does not do:** it is not investment advice, not a rating, and not a guarantee that a token is safe. It cannot see off-chain control or economic design. A low score means fewer risk signals were found, not that there is no risk. Use it as one input to your own review.
 
 ## Supported chains
 

@@ -205,75 +205,65 @@
       "title": "Risk overview",
       "transformation": {
         "fields": [
-          "chain",
-          "address",
-          "riskScore",
-          "lpLockedPct",
-          "holderConcentrationPct",
           "overallRiskLevel",
           "overallRiskScore",
-          "adjustedRiskScore",
-          "adjustedRiskLevel",
-          "flags",
+          "summary",
+          "chain",
+          "address",
           "marketFlags",
+          "flags",
+          "holderConcentrationPct",
+          "lpLockedPct",
           "ownerStatus",
-          "onchainUpgradeable",
-          "hasAdminVaultSweep",
           "error"
         ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "chain": {
-            "format": "text"
-          },
-          "address": {
-            "format": "text"
-          },
-          "riskScore": {
-            "format": "number"
-          },
-          "adjustedRiskScore": {
-            "format": "number"
-          },
-          "adjustedRiskLevel": {
-            "format": "text"
-          },
-          "flags": {
-            "format": "array"
-          },
-          "ownerStatus": {
-            "format": "text"
-          },
-          "onchainUpgradeable": {
-            "format": "boolean"
-          },
-          "hasAdminVaultSweep": {
-            "format": "boolean"
-          },
-          "error": {
+          "overallRiskLevel": {
+            "label": "Verdict",
             "format": "text"
           },
           "overallRiskScore": {
-            "label": "overallRiskScore",
+            "label": "Risk score",
             "format": "number"
           },
-          "overallRiskLevel": {
-            "label": "overallRiskLevel",
+          "summary": {
+            "label": "Why",
+            "format": "text"
+          },
+          "chain": {
+            "label": "Chain",
+            "format": "text"
+          },
+          "address": {
+            "label": "Address",
             "format": "text"
           },
           "marketFlags": {
-            "label": "marketFlags",
+            "label": "Market flags",
+            "format": "array"
+          },
+          "flags": {
+            "label": "Code flags",
             "format": "array"
           },
           "holderConcentrationPct": {
-            "label": "holderConcentrationPct",
+            "label": "Top 10 holders % (ex-pools)",
             "format": "number"
           },
           "lpLockedPct": {
-            "label": "lpLockedPct",
+            "label": "LP locked %",
             "format": "number"
+          },
+          "ownerStatus": {
+            "label": "Owner",
+            "format": "text"
+          },
+          "error": {
+            "label": "Error",
+            "format": "text"
           }
         }
       }
