@@ -9,6 +9,8 @@ LOW 0/100    sol  no red flags found
   since first seen: ok (price +12%, LP retained 96%)
 ```
 
+**Live daily report:** see today's new token pairs with risk scores and their tracked outcomes at [imranrazabozdar.github.io/Engine-Fundamentals](https://imranrazabozdar.github.io/Engine-Fundamentals/).
+
 ## Why this feed
 
 - **Risk and outcome in one row.** Other feeds list new pairs, or score tokens. This one does both and then follows up, so a schedule builds your own measured track record.

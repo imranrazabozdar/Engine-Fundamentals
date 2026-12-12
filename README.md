@@ -10,6 +10,8 @@ LOW 0/100    sol USDC
   • issuer controls (mint, freeze) listed as context, not scored
 ```
 
+**Live daily report:** see today's new token pairs with risk scores and their tracked outcomes at [imranrazabozdar.github.io/Engine-Fundamentals](https://imranrazabozdar.github.io/Engine-Fundamentals/).
+
 ## Why this scanner
 
 Most token checkers show one data source. This one combines three independent views and reports where they disagree:

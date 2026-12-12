@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 AUDITOR_URL = "https://apify.com/rocky_skewer/defi-contract-risk-auditor"
 FEED_URL = "https://apify.com/rocky_skewer/new-pairs-risk-feed"
+SITE_URL = "https://imranrazabozdar.github.io/Engine-Fundamentals/"
 MAX_ROWS = 40
 LEVEL_ORDER = {"high": 0, "medium": 1, "low": 2}
 
@@ -145,7 +146,12 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     rows, track = from_apify() if os.environ.get("APIFY_TOKEN") else live()
     (out / "index.html").write_text(render(rows, track, datetime.now(timezone.utc)))
-    (out / "robots.txt").write_text("User-agent: *\nAllow: /\n")
+    (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n")
+    (out / "sitemap.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        f'<url><loc>{SITE_URL}</loc><lastmod>{datetime.now(timezone.utc):%Y-%m-%d}</lastmod>'
+        '<changefreq>daily</changefreq></url></urlset>\n')
     print(f"wrote {out / 'index.html'} with {len(rows)} pairs; track record: {bool(track and track['levels'])}")
 
 
