@@ -6,7 +6,7 @@
     "contracts": {
       "title": "Contracts",
       "type": "array",
-      "description": "EVM contracts to triage. Source must be verified on the chain's explorer. Up to 25 per run.",
+      "description": "Tokens or contracts to check, 1-25 per run. Each item: {\"chain\": \"eth\"|\"bsc\"|\"base\"|\"sol\", \"address\": \"0x...\" or Solana mint}. Example: [{\"chain\":\"bsc\",\"address\":\"0xc85f17725c6aa68a873339ee07d01d020af27777\"}]",
       "editor": "json",
       "minItems": 1,
       "maxItems": 25,
@@ -56,5 +56,6 @@
       "editor": "checkbox",
       "default": true
     }
-  }
+  },
+  "description": "Risk-check crypto tokens and smart contracts before buying, approving or integrating them. Give a list of {chain, address}; returns one JSON verdict per token (overallRiskLevel low/medium/high, overallRiskScore 0-100, plain-English summary and flags such as honeypot, hidden owner, owner can change balances, unlocked LP, holder concentration, upgradeable proxy, admin withdraw). Use for questions like 'is this token a scam/rug/honeypot?'."
 }
