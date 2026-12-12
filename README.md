@@ -1,6 +1,6 @@
 # Token & Contract Risk Scanner: Honeypots, Hidden Owners, Rug Signals
 
-**Check a token before you touch it.** Paste up to 25 token or contract addresses on Ethereum, BNB Chain, Base or Solana and get back a clear verdict (low, medium or high), a 0–100 risk score and plain-English reasons, as structured JSON for people, bots and AI agents.
+**Honeypot checker and rug pull checker for crypto tokens.** A token scanner for traders, researchers, no-code users and AI agents. **Check a token before you touch it.** Paste up to 25 token or contract addresses on Ethereum, BNB Chain, Base or Solana and get back a clear verdict (low, medium or high), a 0–100 risk score and plain-English reasons, as structured JSON for people, bots and AI agents. Results export to Excel or CSV from the dataset.
 
 ```text
 HIGH 55/100  bsc 0xc85f…7777
