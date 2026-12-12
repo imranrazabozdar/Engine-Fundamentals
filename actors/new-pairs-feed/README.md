@@ -18,6 +18,17 @@ LOW 0/100    sol  no red flags found
 - **Outcome labels that separate a rug from a dump.** `liquidity_removed` means LP fell far more than the price explains; `price_collapse` means holders sold; a pool with ≥95% locked LP is never labelled a rug.
 - **Stablecoin-style issuer controls are context, not alarms.**
 
+## Use it from AI agents (MCP)
+
+Connect Claude, Cursor or any MCP client through Apify's hosted MCP server:
+
+```
+https://mcp.apify.com/?actors=rocky_skewer/defi-contract-risk-auditor,rocky_skewer/new-pairs-risk-feed
+Authorization: Bearer <YOUR_APIFY_TOKEN>
+```
+
+Then ask: "Is this token a honeypot or rug?" or "Which new Solana tokens from the last hour look risky?"
+
 ## Input
 
 | Field | Default | Meaning |

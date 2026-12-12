@@ -50,6 +50,17 @@ The on-chain check reads `owner()` (renounced, wallet, contract, or none), detec
 
 **What it does not do:** it is not investment advice, not a rating, and not a guarantee that a token is safe. It cannot see off-chain control or economic design. A low score means fewer risk signals were found, not that there is no risk. Use it as one input to your own review.
 
+## Use it from AI agents (MCP)
+
+Connect Claude, Cursor or any MCP client through Apify's hosted MCP server:
+
+```
+https://mcp.apify.com/?actors=rocky_skewer/defi-contract-risk-auditor,rocky_skewer/new-pairs-risk-feed
+Authorization: Bearer <YOUR_APIFY_TOKEN>
+```
+
+Then ask: "Is this token a honeypot or rug?" or "Which new Solana tokens from the last hour look risky?"
+
 ## Supported chains
 
 | Value | Chain |
