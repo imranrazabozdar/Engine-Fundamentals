@@ -1797,7 +1797,8 @@ def test_radar_defillama_row_falls_back_to_defillama_page(tmp_path):
     path = tmp_path / "radar_fb.db"
     rc = odb.connect(path)
     odb.upsert(rc, {"source": "defillama_protocols", "external_id": "some-slug",
-                    "title": "New protocol listed: Some", "url": None, "published_at": NOW},
+                    "title": "New protocol listed: Some", "url": None, "published_at": NOW,
+                    "listed_at": NOW},
                40.0, [], now=NOW)
     rc.close()
     items = rp.radar_items(path, NOW)
@@ -2039,3 +2040,187 @@ def test_cli_sends_digest_when_credentials_present(monkeypatch, tmp_path, capsys
     msg = _FakeSMTP.instances[0].sent[0]
     assert msg["Subject"].startswith("DeFi Risk Report — ")
     assert [a.get_filename() for a in msg.iter_attachments()] == ["r2.pdf"]
+
+
+# --- interface stripping, on-chain context, outcome labels ------------------------------------
+
+def test_interface_declarations_are_not_admin_controls():
+    from defi_risk import contract_auditor as ca
+    src = """
+    interface IVault { function emergencyWithdraw(uint256 pid) external; struct S { uint a; } }
+    interface IFactory { function setFeeTo(address) external; }
+    contract Token { function transfer(address to, uint256 v) public returns (bool) { return true; } }
+    """
+    rep = ca.analyse_source(src)
+    assert "admin_vault_sweep" not in rep["admin_privileges"]
+    assert "mutable_fees" not in rep["admin_privileges"]
+
+
+def test_real_sweep_still_flagged_next_to_an_interface():
+    from defi_risk import contract_auditor as ca
+    src = """
+    interface IERC20 { function transfer(address, uint256) external returns (bool); }
+    contract Token { address owner; modifier onlyOwner() { require(msg.sender == owner); _; }
+      function emergencyWithdraw() external onlyOwner { payable(owner).transfer(address(this).balance); } }
+    """
+    assert "admin_vault_sweep" in ca.analyse_source(src)["admin_privileges"]
+
+
+def test_clone_target_parses_eip1167_bytecode():
+    from defi_risk import onchain
+    target = "ab" * 20
+    code = "0x363d3d373d3d3d363d73" + target + "5af43d82803e903d91602b57fd5bf3"
+    assert onchain.clone_target(code) == "0x" + target
+    assert onchain.clone_target("0x6080604052") is None
+
+
+def _fake_batch(results):
+    calls = []
+
+    def batch(url, reqs):
+        calls.append(reqs)
+        return results.pop(0)
+    return batch, calls
+
+
+def test_onchain_context_renounced_clone():
+    from defi_risk import onchain
+    zero_word = "0x" + "0" * 64
+    code = "0x363d3d373d3d3d363d73" + "cd" * 20 + "5af43d82803e903d91602b57fd5bf3"
+    batch, _ = _fake_batch([[code, zero_word, zero_word, zero_word, zero_word]])
+    ctx = onchain.onchain_context("0x" + "1" * 40, "bsc", rpc_url="http://x", batch=batch)
+    assert ctx["status"] == "ok" and ctx["owner_status"] == "renounced"
+    assert ctx["is_minimal_clone"] is True and ctx["upgradeable"] is False
+
+
+def test_onchain_context_eoa_owner_and_standard_proxy():
+    from defi_risk import onchain
+    owner_word = "0x" + "0" * 24 + "ee" * 20
+    impl_word = "0x" + "0" * 24 + "11" * 20
+    zero_word = "0x" + "0" * 64
+    batch, _ = _fake_batch([["0x6080", owner_word, impl_word, zero_word, zero_word], ["0x"]])
+    ctx = onchain.onchain_context("0x" + "1" * 40, "eth", rpc_url="http://x", batch=batch)
+    assert ctx["owner_status"] == "eoa" and ctx["upgradeable"] is True
+
+
+def test_onchain_context_failure_is_unknown_not_safe():
+    from defi_risk import onchain
+
+    def boom(url, reqs):
+        raise RuntimeError("rpc down")
+    ctx = onchain.onchain_context("0x" + "1" * 40, "eth", rpc_url="http://x", batch=boom)
+    assert ctx["status"] == "unknown"
+    rep = {"risk_score": 70.0, "admin_privileges": {"admin_vault_sweep": ["sweep"]}}
+    assert onchain.adjusted_risk_score(rep, ctx) == (70.0, [])
+
+
+def test_adjusted_score_discounts_clone_and_renounced_owner():
+    from defi_risk import onchain
+    rep = {"risk_score": 70.0, "functions": ["transfer"],
+           "admin_privileges": {"upgradeable_proxy": ["delegatecall"],
+                                "admin_vault_sweep": ["emergencyWithdraw"],
+                                "owner_gated_functions": 3}}
+    ctx = {"status": "ok", "owner_status": "renounced", "is_minimal_clone": True,
+           "upgradeable": False, "proxy_admin": None}
+    score, reasons = onchain.adjusted_risk_score(rep, ctx)
+    assert score == 30.0 and len(reasons) == 2
+
+
+def test_adjusted_score_keeps_controls_when_roles_exist():
+    from defi_risk import onchain
+    rep = {"risk_score": 35.0, "functions": ["grantRole", "pause"],
+           "admin_privileges": {"pause_switch": ["pause"]}}
+    ctx = {"status": "ok", "owner_status": "renounced", "is_minimal_clone": False,
+           "upgradeable": None, "proxy_admin": None}
+    assert onchain.adjusted_risk_score(rep, ctx)[0] == 35.0
+
+
+def test_adjusted_score_keeps_real_upgrade_path():
+    from defi_risk import onchain
+    rep = {"risk_score": 20.0, "functions": [],
+           "admin_privileges": {"upgradeable_proxy": ["upgradeTo"]}}
+    ctx = {"status": "ok", "owner_status": "eoa", "is_minimal_clone": False,
+           "upgradeable": None, "proxy_admin": None}
+    assert onchain.adjusted_risk_score(rep, ctx)[0] == 20.0
+
+
+def test_with_onchain_skips_local_files():
+    from defi_risk import onchain
+    out = onchain.with_onchain({"address": "Token.sol", "chain": "local", "risk_score": 15.0},
+                               ctx_fn=lambda a, c: 1 / 0)
+    assert out["adjusted_risk_score"] == 15.0 and out["onchain"] is None
+
+
+def test_outcome_label_separates_price_collapse_from_liquidity_removal():
+    from defi_risk import shadow
+    assert shadow.outcome_label(-99.2, 8.06) == "price_collapse"      # sqrt(0.008) ~ 8.9%
+    assert shadow.outcome_label(-99.33, 4.49) == "liquidity_removed"  # expected ~8.2%
+    assert shadow.outcome_label(-99.99, 0.0) == "liquidity_removed"
+    assert shadow.outcome_label(None, 5.0) == "severe_drop"
+    assert shadow.outcome_label(-10.0, 80.0) == "ok"
+    assert shadow.outcome_label(-10.0, 80.0, honeypot_changed=1) == "honeypot"
+    assert shadow.outcome_label(None, None) is None
+
+
+def test_save_audit_stores_onchain_and_migrates_old_table(tmp_path):
+    import sqlite3
+    from defi_risk import db
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.execute("CREATE TABLE contract_audits (address TEXT NOT NULL, chain TEXT NOT NULL, name TEXT,"
+                " is_verified INTEGER, yield_mechanism TEXT, risk_score REAL,"
+                " admin_privileges_json TEXT, audited_at INTEGER NOT NULL,"
+                " PRIMARY KEY (address, chain, audited_at))")
+    old.commit()
+    old.close()
+    conn = db.connect(path)
+    db.save_audit(conn, {"address": "0xabc", "chain": "bsc", "risk_score": 70.0,
+                         "admin_privileges": {}, "audited_at": 1,
+                         "onchain": {"status": "ok", "owner_status": "renounced"},
+                         "adjusted_risk_score": 30.0})
+    row = conn.execute("SELECT * FROM contract_audits").fetchone()
+    assert row["adjusted_risk_score"] == 30.0 and "renounced" in row["onchain_json"]
+
+
+def test_refresh_reaudits_rows_without_onchain(tmp_path):
+    from defi_risk import db
+    conn = db.connect(tmp_path / "r.db")
+    db.save_audit(conn, {"address": "0x" + "a" * 40, "chain": "bsc", "risk_score": 70.0,
+                         "admin_privileges": {}, "audited_at": 1})
+    seen = []
+
+    def audit(addr, chain):
+        seen.append(addr)
+        return {"address": addr, "chain": chain, "risk_score": 50.0, "admin_privileges": {},
+                "onchain": {"status": "ok"}, "adjusted_risk_score": 30.0, "audited_at": 2}
+    assert ls.refresh_audits_without_onchain(conn, audit, sleeper=lambda s: None) == 1
+    assert ls.refresh_audits_without_onchain(conn, audit, sleeper=lambda s: None) == 0
+    assert len(seen) == 1
+
+
+def test_report_uses_adjusted_score_for_warnings():
+    from defi_risk import report_pdf as rp
+    audit = {"address": "0x" + "a" * 40, "chain": "bsc", "name": "T", "risk_score": 70.0,
+             "adjusted_risk_score": 30.0, "admin_privileges_json": "{}",
+             "onchain_json": '{"status": "ok", "owner_status": "renounced", "is_minimal_clone": true}'}
+    pool = {"token_address": "0x" + "a" * 40, "chain": "bsc"}
+    assert rp.high_risk_warnings([pool], [audit]) == []
+    assert rp.score_text(audit) == "70 -> 30"
+    assert rp.onchain_text(audit) == "renounced, clone"
+    assert rp.onchain_text({"onchain_json": None}) == "not checked"
+
+
+def test_radar_hides_protocols_without_a_real_listing_date(tmp_path):
+    from defi_risk import report_pdf as rp
+    path = tmp_path / "radar_age.db"
+    rc = odb.connect(path)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "augur",
+                    "title": "New protocol listed: Augur", "url": "https://augur.net",
+                    "url_verified": True, "published_at": None, "listed_at": None}, 45.0, [], now=NOW)
+    odb.upsert(rc, {"source": "defillama_protocols", "external_id": "fresh",
+                    "title": "New protocol listed: Fresh", "url": "https://fresh.example",
+                    "url_verified": True, "published_at": NOW, "listed_at": NOW}, 45.0, [], now=NOW)
+    rc.close()
+    titles = [i["title"] for i in rp.radar_items(path, NOW)]
+    assert "New protocol listed: Fresh" in titles
+    assert "New protocol listed: Augur" not in titles

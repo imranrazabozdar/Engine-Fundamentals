@@ -50,6 +50,29 @@ def strip_comments(src: str) -> str:
     return COMMENT_RE.sub("", src)
 
 
+INTERFACE_RE = re.compile(r"\binterface\s+\w+[^{;]*\{")
+
+
+def strip_interfaces(src: str) -> str:
+    """Remove `interface X { ... }` blocks.
+
+    An interface only declares the functions of some other contract. Nothing in it runs on this
+    contract, so a name like emergencyWithdraw inside an interface is not an admin control here.
+    """
+    out, pos = [], 0
+    for m in INTERFACE_RE.finditer(src):
+        if m.start() < pos:
+            continue  # nested inside a block already removed
+        depth, i = 1, m.end()
+        while i < len(src) and depth:
+            depth += {"{": 1, "}": -1}.get(src[i], 0)
+            i += 1
+        out.append(src[pos:m.start()])
+        pos = i
+    out.append(src[pos:])
+    return "".join(out)
+
+
 def classify_yield(src: str) -> str:
     external = bool(YIELD_EXTERNAL.search(src))
     internal = bool(YIELD_INTERNAL_BALANCE.search(src)) and bool(PAYOUT.search(src))
@@ -125,7 +148,7 @@ def risk_score(yield_mech: str, privileges: dict, is_verified: bool | None) -> f
 def analyse_source(src: str, abi_names: list[str] | None = None, is_verified: bool | None = None,
                    name: str | None = None, address: str | None = None,
                    chain: str | None = None) -> dict:
-    clean = strip_comments(src)
+    clean = strip_interfaces(strip_comments(src))
     yield_mech = classify_yield(clean)
     privs = find_admin_privileges(clean, abi_names)
     return {

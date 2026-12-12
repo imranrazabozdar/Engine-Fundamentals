@@ -38,6 +38,9 @@ def _fmt_pct(x) -> str:
 def cmd_audit(args) -> int:
     try:
         rep = contract_auditor.audit_contract(args.address, args.chain, args.file, args.api_key)
+        if args.address and not args.file:
+            from . import onchain
+            rep = onchain.with_onchain(rep)
     except (RuntimeError, ValueError, OSError) as e:
         print(f"audit failed: {e}", file=sys.stderr)
         return 2
@@ -51,6 +54,14 @@ def cmd_audit(args) -> int:
     print(f"Verified        : {rep['is_verified']}")
     print(f"Yield mechanism : {rep['yield_mechanism']}")
     print(f"Risk score      : {rep['risk_score']:.0f} / 100 (triage, not a rating)")
+    ctx = rep.get("onchain") or {}
+    if ctx.get("status") == "ok":
+        print(f"On-chain        : owner {ctx.get('owner_status')}, "
+              f"clone {ctx.get('is_minimal_clone')}, upgradeable {ctx.get('upgradeable')}")
+        print(f"Adjusted score  : {rep['adjusted_risk_score']:.0f} / 100"
+              + (f" ({'; '.join(rep['adjustment_reasons'])})" if rep.get("adjustment_reasons") else ""))
+    elif ctx:
+        print("On-chain        : lookup failed; adjusted score equals the static score")
     print("Admin privileges:")
     if not rep["admin_privileges"]:
         print("  none matched")

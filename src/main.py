@@ -18,7 +18,7 @@ import time
 
 from apify import Actor
 
-from defi_risk import contract_auditor
+from defi_risk import contract_auditor, onchain
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 MAX_CONTRACTS = 25
@@ -27,6 +27,7 @@ DEFAULT_CONTRACTS = [{"chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eA
 PACING_SECONDS = 0.25  # stay under the explorer's per-second limit
 HIGH_RISK_ABOVE = 50   # matches the high-risk threshold used in the PDF report
 MEDIUM_RISK_FROM = 15  # matches the benchmark contract threshold
+ONCHAIN_FN = onchain.onchain_context  # replaced in tests so they make no network calls
 
 
 def risk_level(score: float) -> str:
@@ -46,10 +47,14 @@ def flags_from(report: dict) -> list[str]:
     return flags
 
 
-def summarise(score: float, level: str, flags: list[str]) -> str:
+def summarise(score: float, level: str, flags: list[str],
+              adjusted: float | None = None, reasons: list[str] | None = None) -> str:
     listed = ", ".join(flags) if flags else "none"
-    return (f"Static triage score {score:.0f}/100 ({level}). "
-            f"Flags: {listed}. Not investment advice.")
+    text = f"Static triage score {score:.0f}/100 ({level}). Flags: {listed}."
+    if adjusted is not None and abs(adjusted - score) >= 0.5:
+        text += (f" After on-chain checks: {adjusted:.0f}/100 ({risk_level(adjusted)}); "
+                 + "; ".join(reasons or []) + ".")
+    return text + " Not investment advice."
 
 
 def to_record(report: dict, chain: str, address: str, include_raw: bool) -> dict:
@@ -57,6 +62,11 @@ def to_record(report: dict, chain: str, address: str, include_raw: bool) -> dict
     level = risk_level(score)
     flags = flags_from(report)
     privs = report.get("admin_privileges", {})
+    ctx = report.get("onchain") or {}
+    known = ctx.get("status") == "ok"
+    adjusted = report.get("adjusted_risk_score")
+    adjusted = score if adjusted is None else float(adjusted)
+    reasons = report.get("adjustment_reasons") or []
     record = {
         "chain": chain,
         "address": address,
@@ -65,9 +75,15 @@ def to_record(report: dict, chain: str, address: str, include_raw: bool) -> dict
         "flags": flags,
         "isUpgradeableProxy": "upgradeable_proxy" in privs,
         "hasAdminVaultSweep": "admin_vault_sweep" in privs,
-        "summary": summarise(score, level, flags),
+        "summary": summarise(score, level, flags, adjusted, reasons),
         "auditedAt": report.get("audited_at") or int(time.time()),
         "error": None,
+        "adjustedRiskScore": adjusted,
+        "adjustedRiskLevel": risk_level(adjusted),
+        "adjustmentReasons": reasons,
+        "ownerStatus": ctx.get("owner_status") if known else "unknown",
+        "isMinimalClone": ctx.get("is_minimal_clone") if known else None,
+        "onchainUpgradeable": ctx.get("upgradeable") if known else None,
     }
     if include_raw:
         record["rawFindings"] = {
@@ -85,6 +101,8 @@ def error_record(chain: str, address: str, message: str) -> dict:
         "chain": chain, "address": address, "riskScore": None, "riskLevel": None,
         "flags": [], "isUpgradeableProxy": None, "hasAdminVaultSweep": None,
         "summary": None, "auditedAt": int(time.time()), "error": message,
+        "adjustedRiskScore": None, "adjustedRiskLevel": None, "adjustmentReasons": [],
+        "ownerStatus": None, "isMinimalClone": None, "onchainUpgradeable": None,
     }
 
 
@@ -132,6 +150,8 @@ async def run() -> None:
     for chain, address in valid:
         try:
             report = contract_auditor.audit_contract(address, chain, None, api_key)
+            report = onchain.with_onchain({**report, "address": address, "chain": chain},
+                                          ctx_fn=ONCHAIN_FN)
             records.append(to_record(report, chain, address, include_raw))
         except (RuntimeError, ValueError, OSError) as e:
             Actor.log.warning("audit failed for %s on %s", address, chain)

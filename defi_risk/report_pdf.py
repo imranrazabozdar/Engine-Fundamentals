@@ -168,6 +168,39 @@ def shadow_latest_lp(conn) -> dict:
             for r in shadow.summary(conn) if r["lp_retention_pct"] is not None}
 
 
+def effective_score(a) -> float:
+    """Adjusted score when on-chain context exists, else the static score."""
+    keys = a.keys() if hasattr(a, "keys") else []
+    adj = a["adjusted_risk_score"] if "adjusted_risk_score" in keys else None
+    return float(adj if adj is not None else (a["risk_score"] or 0))
+
+
+def onchain_text(a) -> str:
+    """Short on-chain status for Section 4, e.g. 'renounced, clone'."""
+    keys = a.keys() if hasattr(a, "keys") else []
+    raw = a["onchain_json"] if "onchain_json" in keys else None
+    if not raw:
+        return "not checked"
+    try:
+        ctx = json.loads(raw)
+    except ValueError:
+        return "n/a"
+    if ctx.get("status") != "ok":
+        return "lookup failed"
+    parts = [ctx.get("owner_status") or "n/a"]
+    if ctx.get("is_minimal_clone"):
+        parts.append("clone")
+    elif ctx.get("upgradeable"):
+        parts.append("upgradeable")
+    return ", ".join(p.replace("_", " ") for p in parts)
+
+
+def score_text(a) -> str:
+    raw = float(a["risk_score"] or 0)
+    eff = effective_score(a)
+    return f"{raw:.0f}" if abs(raw - eff) < 0.5 else f"{raw:.0f} -> {eff:.0f}"
+
+
 def high_risk_warnings(qualifying_pools, audits, threshold: float = HIGH_RISK_SCORE) -> list[dict]:
     """Qualifying EVM tokens whose saved contract audit scores above `threshold`.
 
@@ -180,21 +213,22 @@ def high_risk_warnings(qualifying_pools, audits, threshold: float = HIGH_RISK_SC
         if p["chain"] not in EVM_CHAINS:
             continue
         a = by_key.get((p["token_address"].lower(), p["chain"]))
-        if a is None or (a["risk_score"] or 0) <= threshold:
+        if a is None or effective_score(a) <= threshold:
             continue
         try:
             controls = sorted(json.loads(a["admin_privileges_json"] or "{}").keys())
         except ValueError:
             controls = []
         out.append({"token": p["token_address"], "chain": p["chain"],
-                    "name": a["name"] or "unnamed", "score": float(a["risk_score"]),
+                    "name": a["name"] or "unnamed", "score": effective_score(a),
                     "controls": ", ".join(controls) or "none listed"})
     return out
 
 
 def warning_text(w: dict) -> str:
-    return (f"WARNING: {w['name']} ({w['chain']} {w['token']}) has a Solidity audit score of "
-            f"{w['score']:.0f} (above {HIGH_RISK_SCORE}) with admin controls: {w['controls']}. "
+    return (f"WARNING: {w['name']} ({w['chain']} {w['token']}) has an audit score of "
+            f"{w['score']:.0f} (above {HIGH_RISK_SCORE}, after on-chain checks) with admin "
+            f"controls: {w['controls']}. "
             "Passing GoPlus checks does not clear this. Treat as high risk until reviewed.")
 
 
@@ -210,6 +244,8 @@ def shadow_alerts(conn) -> list[dict]:
         flipped = r["tax_changed"] == 1 or r["honeypot_changed"] == 1
         if rugged or flipped:
             out.append({**r, "rugged": bool(rugged), "flipped": bool(flipped)})
+    order = {"liquidity_removed": 0, "honeypot": 0, "severe_drop": 1, "price_collapse": 2}
+    out.sort(key=lambda a: order.get(a.get("outcome"), 3))
     return out
 
 
@@ -221,11 +257,14 @@ def snapshot_stats(conn) -> dict:
         "pools_total": len(pools),
         "pools_qualifying": len(qualifying),
         "audits": len(audits),
-        "high_risk_audits": sum(1 for a in audits if (a["risk_score"] or 0) > 50),
+        "high_risk_audits": sum(1 for a in audits if effective_score(a) > HIGH_RISK_SCORE),
         "shadow": shadow.summary_metrics(conn),
         "alerts": shadow_alerts(conn),
         "active_pools": sum(1 for v in shadow_latest_lp(conn).values() if v >= DRAINED_LP_PCT),
         "drained_pools": sum(1 for v in shadow_latest_lp(conn).values() if v < DRAINED_LP_PCT),
+        "drained_qualifying": sum(
+            1 for p in qualifying
+            if (shadow_latest_lp(conn).get((p["token_address"], p["chain"])) or 100) < DRAINED_LP_PCT),
     }
 
 
@@ -269,6 +308,11 @@ def radar_items(path: Path | str | None = None, now: int | None = None) -> list[
             # rescore with the current rules, so stored scores never go stale
             from opportunity_radar import scorer as _sc
             data = json.loads(item["item_json"])
+            if item["source"] == "defillama_protocols" and not (
+                    data.get("listed_at") and data["listed_at"] >= listed_cutoff):
+                # DefiLlama gave no listing date (long-established protocols) or an old one.
+                # The first time we saw it is not a launch date, so it is not shown as new.
+                continue
             score, _, flags = _sc.score_item(data, now)
             if "spam" in flags:
                 continue
@@ -369,11 +413,17 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
         ["Pools in database", str(stats["pools_total"])],
         ["Qualifying pools (LP >= 15k USD, LP/MCap >= 0.05, GoPlus data present)",
          str(stats["pools_qualifying"])],
+        ["  of which LP has since fallen below 20% (moved to Section 3)",
+         str(stats["drained_qualifying"])],
         ["Contract audits", str(stats["audits"])],
-        ["High-risk contract audits (score > 50)", str(stats["high_risk_audits"])],
+        ["High-risk contract audits (score > 50 after on-chain checks)",
+         str(stats["high_risk_audits"])],
         ["Tracked pools (shadow)", str(sh["tracked_pools"])],
         ["Active pools (LP >= 50%)", _pct(sh["active_pct"])],
-        ["Rugged or drained (LP < 20% or honeypot flip)", _pct(sh["rugged_pct"])],
+        ["Liquidity removed or honeypot (LP < 20%, beyond the price fall)",
+         _pct(sh.get("liquidity_removed_pct"))],
+        ["Price collapse (LP < 20%, in line with the price fall: holders sold)",
+         _pct(sh.get("price_collapse_pct"))],
         ["Median / mean price return since entry",
          f"{_pct(sh['median_return_pct'])} / {_pct(sh['mean_return_pct'])}"],
         ["Pools with honeypot or tax flips", str(sh["flip_pools"])],
@@ -387,12 +437,19 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
     solana_unknown = sum(1 for p in qual if p["chain"] == "sol"
                          and (p["sell_tax_pct"] is None or p["is_honeypot"] is None))
     life = pool_lifecycle(conn, generated_at)
-    rows = section2_rows(qual, life, shadow_latest_lp(conn))
+    latest_lp = shadow_latest_lp(conn)
+    dropped = [p for p in qual
+               if (latest_lp.get((p["token_address"], p["chain"])) or 100) < DRAINED_LP_PCT]
+    qual = [p for p in qual if p not in dropped]
+    rows = section2_rows(qual, life, latest_lp)
     pdf.table(["Token", "Chain", "DEX", "LP USD", "Mkt cap USD", "LP/MCap", "Sell tax",
                "Honeypot", "Mintable", "Age", "LP kept"],
               [44, 12, 22, 26, 28, 20, 18, 20, 20, 18, 34], rows[:60])
     for w in high_risk_warnings(qual, _latest_audits(conn)):
         pdf.note(warning_text(w))
+    if dropped:
+        pdf.note(f"{len(dropped)} pool(s) that qualified at discovery now keep under "
+                 f"{DRAINED_LP_PCT:.0f}% of their LP and are listed in Section 3 instead.")
     if solana_unknown:
         pdf.note(f"Note: {solana_unknown} Solana token(s) show n/a for sell tax and honeypot. "
                  "GoPlus does not report these checks for Solana tokens, so they are unknown, "
@@ -404,27 +461,36 @@ def build_pdf_bytes(conn, generated_at: int | None = None, radar_db: Path | str 
     for a in stats["alerts"][:40]:
         why = []
         if a["rugged"]:
-            why.append("LP drop or honeypot")
+            why.append({"liquidity_removed": "liquidity removed",
+                        "honeypot": "honeypot flip",
+                        "price_collapse": "price collapse (holders sold)",
+                        "severe_drop": "LP drop, cause unknown"}.get(a.get("outcome"), "LP drop"))
         if a["tax_changed"] == 1:
             why.append("tax change")
         alert_rows.append([a["token_address"], a["chain"], _pct(a["price_change_pct"]),
                            _pct(a["lp_retention_pct"]), ", ".join(why)])
     pdf.table(["Token", "Chain", "Price chg", "LP kept", "Alert reason"],
               [80, 16, 30, 30, 90], alert_rows)
-    pdf.note("Shadow observations are forward snapshots. Price change is measured from the "
-             "first snapshot. A few minutes of tracking says little about performance. Treat "
+    pdf.note("Price change is measured from each pool's first snapshot. 'Liquidity removed' "
+             "means LP value fell well below what the price fall alone explains (constant-product "
+             "estimate: LP value moves with the square root of price). 'Price collapse' means LP "
+             "fell in line with the price, so holders sold but liquidity was not pulled. Treat "
              "these figures as monitoring, not evidence of edge.")
 
     # 4. Contract audit findings
     pdf.section("4. Contract audit findings")
     crow = []
-    for a in _latest_audits(conn):
+    for a in sorted(_latest_audits(conn), key=effective_score, reverse=True):
         verified = "yes" if a["is_verified"] else ("no" if a["is_verified"] == 0 else "n/a")
         crow.append([na(a["name"] or "unnamed"), abbrev_address(a["address"]), na(a["chain"]),
-                     verified, na(a["yield_mechanism"]), _num(a["risk_score"]),
+                     verified, na(a["yield_mechanism"]), score_text(a), onchain_text(a),
                      controls_text(a["admin_privileges_json"])])
-    pdf.table(["Name", "Address", "Chain", "Verified", "Yield mechanism", "Score", "Admin controls"],
-              [34, 40, 12, 16, 56, 12, 108], crow[:60])
+    pdf.table(["Name", "Address", "Chain", "Verified", "Yield mechanism", "Score", "On-chain",
+               "Admin controls"],
+              [30, 34, 12, 14, 48, 18, 34, 88], crow[:60])
+    pdf.note("Score shows the static score, then '->' the score after on-chain checks where "
+             "they change it: a minimal clone cannot be upgraded, and controls that only a "
+             "renounced owner could use cannot be used.")
 
     # 5. Top Global Opportunities ($0-$50 Radar)
     pdf.section("5. Top Global Opportunities ($0-$50 Radar)")

@@ -9,6 +9,14 @@ Static security triage for EVM smart contracts, returned as structured JSON. It 
 - mutable fees, pause switches, address restrictions, and transaction limits
 - unverified source
 
+It then **checks the deployed contract on-chain**, because source code shows which admin functions exist but not who can use them today:
+
+- `owner()`: renounced, a wallet, a contract, or no owner function
+- EIP-1167 minimal clones, whose logic can never be upgraded
+- EIP-1967 proxy slots (implementation, admin, beacon)
+
+The result is a second score, `adjustedRiskScore`, which discounts only controls the chain shows nobody can use. If a lookup fails, the adjusted score equals the static score: a failed check never lowers it.
+
 **What it does not do:** it is not investment advice, not a rating, and not a guarantee that a contract is safe. It reads source code statically. It cannot see runtime behaviour, economic design, or off-chain control. A low score means the scanner found fewer patterns, not that the contract is free of risk. Use it as one input to a review.
 
 ## Supported chains
@@ -37,7 +45,34 @@ Contracts must be verified on the chain's explorer. Unverified contracts are sti
 
 ## Output
 
-One dataset item per contract. Example from a live run on WETH9 (Ethereum), with `includeRawFindings: true`:
+One dataset item per contract.
+
+Example from a live run on a BSC launchpad token (`includeRawFindings: false`). The source contains proxy-style code, but on-chain the token is a minimal clone with renounced ownership, so the adjusted score drops:
+
+```json
+{
+  "chain": "bsc",
+  "address": "0x67b8cadff32994ab5cc22b884a32bec874357777",
+  "riskScore": 50.0,
+  "riskLevel": "medium",
+  "flags": ["upgradeable_proxy"],
+  "isUpgradeableProxy": true,
+  "hasAdminVaultSweep": false,
+  "summary": "Static triage score 50/100 (medium). Flags: upgradeable_proxy. After on-chain checks: 30/100 (medium); minimal clone: logic cannot be upgraded; ownership renounced. Not investment advice.",
+  "auditedAt": 1797054255,
+  "error": null,
+  "adjustedRiskScore": 30.0,
+  "adjustedRiskLevel": "medium",
+  "adjustmentReasons": ["minimal clone: logic cannot be upgraded", "ownership renounced"],
+  "ownerStatus": "renounced",
+  "isMinimalClone": true,
+  "onchainUpgradeable": false
+}
+```
+
+The remaining 30 comes from the token's dividend mechanism, which pays out from its own balance.
+
+Example from a live run on WETH9 (Ethereum), with `includeRawFindings: true`. These are the fields from before the on-chain checks were added:
 
 ```json
 {
@@ -70,6 +105,12 @@ One dataset item per contract. Example from a live run on WETH9 (Ethereum), with
 | `flags` | Admin-control categories found, plus `unverified_source` if applicable. |
 | `isUpgradeableProxy` | `true` if upgrade or `delegatecall` patterns were found. |
 | `hasAdminVaultSweep` | `true` if emergency withdraw, rescue, or sweep functions were found. |
+| `adjustedRiskScore` | `riskScore` minus controls the chain shows nobody can use. Equals `riskScore` when on-chain checks are unavailable. |
+| `adjustedRiskLevel` | Level of `adjustedRiskScore`, same thresholds. |
+| `adjustmentReasons` | Why the adjusted score differs. |
+| `ownerStatus` | `renounced`, `eoa`, `contract`, `no_owner_function` or `unknown`. |
+| `isMinimalClone` | `true` for an EIP-1167 clone, whose logic can never be upgraded. |
+| `onchainUpgradeable` | `true` for a standard proxy, `false` for a clone, `null` when it cannot be determined. |
 | `error` | Set when a contract could not be audited or the input was invalid. Other fields are `null`. |
 
 Errors are returned as records rather than failing the whole run, so one bad address does not block the others.
@@ -82,4 +123,11 @@ If you run the Actor yourself (for example, from source or a private copy), set 
 
 ## Method
 
-The scoring rules come from the `defi_risk` static audit engine, which is also used for the project's own reports. Those rules are documented in the repository. The Actor adds no new rules. It only validates input and maps results to the output above.
+The scoring rules come from the `defi_risk` static audit engine, which is also used for the project's own reports. Function names inside `interface` declarations are ignored, because an interface only describes another contract and nothing in it runs on the contract being audited.
+
+`adjustedRiskScore` applies these discounts on top of the static score:
+
+- the upgradeable-proxy weight, when the contract is a minimal clone, or when no proxy slot is set and the only evidence was a bare `delegatecall` (common in library code)
+- owner-only controls (fees, pause, blacklists, limits, sweeps), when `owner()` is renounced and no proxy admin or role-based access control remains
+
+Role-based access control (`grantRole`, `hasRole`) blocks the owner discount, because roles can still act after ownership is renounced.

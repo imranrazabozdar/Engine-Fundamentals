@@ -94,14 +94,22 @@ POOL_COLUMNS = ["token_address", "chain", "pool_type", "lp_usd", "market_cap_usd
                 "sellable_verified", "checked_at"] + [c for c, _ in POOL_EXTRA_COLUMNS]
 
 
+AUDIT_EXTRA_COLUMNS = [
+    ("onchain_json", "TEXT"),          # owner, clone and proxy facts read from the chain
+    ("adjusted_risk_score", "REAL"),   # static score minus controls the chain shows are unusable
+]
+
+
 def migrate(conn: sqlite3.Connection) -> list[str]:
-    """Add any missing pool_metrics columns. Returns the names of columns added."""
-    have = {r[1] for r in conn.execute("PRAGMA table_info(pool_metrics)")}
+    """Add any missing pool_metrics and contract_audits columns. Returns the names added."""
     added = []
-    for name, decl in POOL_EXTRA_COLUMNS:
-        if name not in have:
-            conn.execute(f"ALTER TABLE pool_metrics ADD COLUMN {name} {decl}")
-            added.append(name)
+    for table, extra in (("pool_metrics", POOL_EXTRA_COLUMNS),
+                         ("contract_audits", AUDIT_EXTRA_COLUMNS)):
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in extra:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                added.append(name)
     if added:
         conn.commit()
     return added
@@ -121,12 +129,26 @@ def now() -> int:
 
 
 def save_audit(conn, rec: dict) -> None:
+    onchain = rec.get("onchain")
     conn.execute(
-        "INSERT OR REPLACE INTO contract_audits VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO contract_audits (address, chain, name, is_verified,"
+        " yield_mechanism, risk_score, admin_privileges_json, audited_at, onchain_json,"
+        " adjusted_risk_score) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (rec["address"], rec["chain"], rec.get("name"),
          None if rec.get("is_verified") is None else int(bool(rec["is_verified"])),
          rec.get("yield_mechanism"), rec.get("risk_score"),
-         json.dumps(rec.get("admin_privileges", {})), rec.get("audited_at", now())))
+         json.dumps(rec.get("admin_privileges", {})), rec.get("audited_at", now()),
+         None if onchain is None else json.dumps(onchain),
+         rec.get("adjusted_risk_score")))
+    conn.commit()
+
+
+def update_onchain(conn, address: str, chain: str, audited_at: int,
+                   onchain: dict, adjusted: float) -> None:
+    """Attach on-chain context to an existing audit row (used to backfill older audits)."""
+    conn.execute("UPDATE contract_audits SET onchain_json=?, adjusted_risk_score=?"
+                 " WHERE address=? AND chain=? AND audited_at=?",
+                 (json.dumps(onchain), adjusted, address, chain, audited_at))
     conn.commit()
 
 

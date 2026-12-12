@@ -3,37 +3,183 @@
   "fields": {
     "type": "object",
     "properties": {
-      "chain": { "type": "string", "description": "eth, base or bsc" },
-      "address": { "type": "string", "description": "Contract address as submitted" },
-      "riskScore": { "type": ["number", "null"], "description": "Static triage score 0-100. Not a rating." },
-      "riskLevel": { "type": ["string", "null"], "enum": ["low", "medium", "high", null], "description": "low below 15, medium 15-50, high above 50" },
-      "flags": { "type": "array", "items": { "type": "string" }, "description": "Admin-control categories found, plus unverified_source if the source is not verified" },
-      "isUpgradeableProxy": { "type": ["boolean", "null"], "description": "True if upgrade or delegatecall patterns were found" },
-      "hasAdminVaultSweep": { "type": ["boolean", "null"], "description": "True if emergency withdraw, rescue or sweep functions were found" },
-      "summary": { "type": ["string", "null"] },
-      "auditedAt": { "type": "integer", "description": "Unix time of the audit" },
-      "error": { "type": ["string", "null"], "description": "Set when the contract could not be audited" },
-      "rawFindings": { "type": "object", "description": "Only when includeRawFindings is true" }
+      "chain": {
+        "type": "string",
+        "description": "eth, base or bsc"
+      },
+      "address": {
+        "type": "string",
+        "description": "Contract address as submitted"
+      },
+      "riskScore": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Static triage score 0-100. Not a rating."
+      },
+      "riskLevel": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          null
+        ],
+        "description": "Level of the static riskScore: low below 15, medium 15-50, high above 50"
+      },
+      "flags": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Admin-control categories found, plus unverified_source if the source is not verified"
+      },
+      "isUpgradeableProxy": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "description": "True if upgrade or delegatecall patterns were found in source (static). See onchainUpgradeable for the deployed contract."
+      },
+      "hasAdminVaultSweep": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "description": "True if emergency withdraw, rescue or sweep functions were found"
+      },
+      "summary": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "auditedAt": {
+        "type": "integer",
+        "description": "Unix time of the audit"
+      },
+      "error": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "Set when the contract could not be audited"
+      },
+      "rawFindings": {
+        "type": "object",
+        "description": "Only when includeRawFindings is true"
+      },
+      "adjustedRiskScore": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "riskScore minus controls the chain shows nobody can use (renounced owner, non-upgradeable clone). Equals riskScore when on-chain checks are unavailable."
+      },
+      "adjustedRiskLevel": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          null
+        ],
+        "description": "Level of adjustedRiskScore"
+      },
+      "adjustmentReasons": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Why adjustedRiskScore differs from riskScore"
+      },
+      "ownerStatus": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "owner() on-chain: renounced, eoa, contract, no_owner_function or unknown"
+      },
+      "isMinimalClone": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "description": "True for an EIP-1167 clone, whose logic can never be upgraded"
+      },
+      "onchainUpgradeable": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "description": "True for a standard EIP-1967 proxy, false for a clone, null when not determinable"
+      }
     },
-    "required": ["chain", "address", "flags", "auditedAt", "error"]
+    "required": [
+      "chain",
+      "address",
+      "flags",
+      "auditedAt",
+      "error"
+    ]
   },
   "views": {
     "overview": {
       "title": "Risk overview",
       "transformation": {
-        "fields": ["chain", "address", "riskScore", "riskLevel", "flags", "isUpgradeableProxy", "hasAdminVaultSweep", "error"]
+        "fields": [
+          "chain",
+          "address",
+          "riskScore",
+          "adjustedRiskScore",
+          "adjustedRiskLevel",
+          "flags",
+          "ownerStatus",
+          "onchainUpgradeable",
+          "hasAdminVaultSweep",
+          "error"
+        ]
       },
       "display": {
         "component": "table",
         "properties": {
-          "chain": { "format": "text" },
-          "address": { "format": "text" },
-          "riskScore": { "format": "number" },
-          "riskLevel": { "format": "text" },
-          "flags": { "format": "array" },
-          "isUpgradeableProxy": { "format": "boolean" },
-          "hasAdminVaultSweep": { "format": "boolean" },
-          "error": { "format": "text" }
+          "chain": {
+            "format": "text"
+          },
+          "address": {
+            "format": "text"
+          },
+          "riskScore": {
+            "format": "number"
+          },
+          "adjustedRiskScore": {
+            "format": "number"
+          },
+          "adjustedRiskLevel": {
+            "format": "text"
+          },
+          "flags": {
+            "format": "array"
+          },
+          "ownerStatus": {
+            "format": "text"
+          },
+          "onchainUpgradeable": {
+            "format": "boolean"
+          },
+          "hasAdminVaultSweep": {
+            "format": "boolean"
+          },
+          "error": {
+            "format": "text"
+          }
         }
       }
     }

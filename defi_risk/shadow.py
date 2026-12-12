@@ -15,6 +15,43 @@ import sqlite3
 from . import db, launch_scanner as ls
 
 TAX_CHANGE_PP = 1.0  # a change of more than one percentage point counts as a tax change
+LOW_LP_PCT = 20.0              # LP retention below this is a severe drop
+PRICE_ONLY_SHARE = 0.6         # LP kept within 60% of the price-only expectation = price collapse
+
+
+def expected_lp_pct(price_change_pct: float | None) -> float | None:
+    """LP value retained (%) if only the price moved and nobody added or removed liquidity.
+
+    In a constant-product pool, the USD value of liquidity scales with the square root of the
+    token price. Concentrated-liquidity pools only approximate this.
+    """
+    if price_change_pct is None:
+        return None
+    return 100.0 * max(0.0, 1.0 + price_change_pct / 100.0) ** 0.5
+
+
+def outcome_label(price_change_pct: float | None, lp_retention_pct: float | None,
+                  honeypot_changed: int | None = None) -> str | None:
+    """Classify a tracked pool's latest state.
+
+    honeypot            a honeypot flip was recorded
+    liquidity_removed   LP fell below LOW_LP_PCT and well below what the price fall explains
+    price_collapse      LP fell below LOW_LP_PCT in line with the price fall (holders sold)
+    severe_drop         LP fell below LOW_LP_PCT but the price change is unknown
+    ok                  LP at or above LOW_LP_PCT
+    None                no followup yet
+    """
+    if honeypot_changed == 1:
+        return "honeypot"
+    if lp_retention_pct is None:
+        return None
+    if lp_retention_pct >= LOW_LP_PCT:
+        return "ok"
+    expected = expected_lp_pct(price_change_pct)
+    if expected is None:
+        return "severe_drop"
+    return "price_collapse" if lp_retention_pct >= PRICE_ONLY_SHARE * expected \
+        else "liquidity_removed"
 
 
 def default_market(token: str, chain: str) -> dict | None:
@@ -136,6 +173,9 @@ def summary(conn) -> list[dict]:
                     "lp_retention_pct": None if last is None else last["lp_retention_pct"],
                     "tax_changed": None if last is None else last["tax_changed"],
                     "honeypot_changed": None if last is None else last["honeypot_changed"],
+                    "outcome": None if last is None else outcome_label(
+                        last["price_change_pct"], last["lp_retention_pct"],
+                        last["honeypot_changed"]),
                     "followups": conn.execute(
                         "SELECT COUNT(*) FROM shadow_observations WHERE kind='followup' AND ref_id=?",
                         (e["id"],)).fetchone()[0]})
@@ -183,6 +223,12 @@ def summary_metrics(conn: sqlite3.Connection, active_lp_pct: float = 50.0,
         "pending_pools": len(entries) - followed,
         "active_pct": pct(len(active)),
         "rugged_pct": pct(len(rugged)),
+        "liquidity_removed_pct": pct(sum(1 for r in latest if outcome_label(
+            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"])
+            in ("liquidity_removed", "honeypot", "severe_drop"))),
+        "price_collapse_pct": pct(sum(1 for r in latest if outcome_label(
+            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"])
+            == "price_collapse")),
         "median_return_pct": _median(rets),
         "mean_return_pct": (sum(rets) / len(rets)) if rets else None,
         "return_samples": len(rets),

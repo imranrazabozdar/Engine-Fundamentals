@@ -524,6 +524,7 @@ import re as _re  # noqa: E402  (kept local to this section)
 from . import db as _db  # noqa: E402
 from . import contract_auditor as _ca  # noqa: E402
 from . import flow_sustainability as _fs  # noqa: E402
+from . import onchain as _oc  # noqa: E402
 
 EVM_CHAINS = ("eth", "base", "bsc")
 AUDIT_LIMIT = 5                      # verified EVM contracts audited per run
@@ -644,7 +645,7 @@ def existing_audit_keys(conn) -> set[tuple[str, str]]:
 
 
 def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=WATCHLIST_PATH,
-                   sleeper=time.sleep) -> dict:
+                   sleeper=time.sleep, refresh_fn=None) -> dict:
     """EVM audits for a discover run, then the custom watchlist (audit + flow check).
 
     1. Qualifying EVM pools with no saved audit are always audited.
@@ -653,11 +654,12 @@ def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=
     Warnings are plain one-line strings. They never include secret values.
     """
     summary = {"discovery": {}, "watchlist": {}, "notes": [], "warnings": []}
+    injected = audit_fn is not None
     if audit_fn is None:
         if not os.environ.get("ETHERSCAN_API_KEY"):
             summary["notes"].append("ETHERSCAN_API_KEY not set; EVM audits skipped")
             return summary
-        audit_fn = lambda a, c: _ca.audit_contract(address=a, chain=c)  # noqa: E731
+        audit_fn = lambda a, c: _oc.with_onchain(_ca.audit_contract(address=a, chain=c))  # noqa: E731
     flow_fn = flow_fn or (lambda c, a: watch_flow(conn, c, a))
 
     existing = existing_audit_keys(conn)
@@ -694,4 +696,40 @@ def run_evm_audits(conn, res: dict, audit_fn=None, flow_fn=None, watchlist_path=
             status = {"status": f"skipped: {type(e).__name__}"}
         watch["flows"][f"{chain}:{addr}"] = status["status"]
     summary["watchlist"] = watch
+    # 4. Older audits without on-chain context are re-audited (default audit function only,
+    #    or an explicit refresh_fn), so injected test doubles never trigger extra audits.
+    if refresh_fn is not None or not injected:
+        summary["refreshed"] = refresh_audits_without_onchain(conn, refresh_fn or audit_fn,
+                                                              sleeper=sleeper)
     return summary
+
+
+REFRESH_LIMIT = 15  # older audits re-audited per run to add on-chain context
+
+
+def refresh_audits_without_onchain(conn, audit_fn, limit: int = REFRESH_LIMIT,
+                                   sleeper=time.sleep) -> int:
+    """Re-audit the latest saved audits that predate on-chain context.
+
+    A fresh audit also applies current scanner rules, so old scores do not go stale.
+    Failures are skipped quietly; the old row stays until a later run succeeds.
+    """
+    rows = conn.execute(
+        "SELECT a.address, a.chain FROM contract_audits a JOIN ("
+        " SELECT address, chain, MAX(audited_at) AS mx FROM contract_audits GROUP BY address, chain"
+        ") m ON a.address=m.address AND a.chain=m.chain AND a.audited_at=m.mx"
+        " WHERE a.onchain_json IS NULL AND a.chain IN ('eth','base','bsc')"
+        " ORDER BY a.risk_score DESC LIMIT ?", (limit,)).fetchall()
+    done = 0
+    for address, chain in rows:
+        try:
+            rep = audit_fn(address, chain)
+        except Exception:  # noqa: BLE001 - one failure must not stop the run
+            continue
+        if rep.get("onchain") is None:
+            continue
+        rep["audited_at"] = max(int(rep.get("audited_at") or 0), _db.now())
+        _db.save_audit(conn, {**rep, "address": address, "chain": chain})
+        done += 1
+        sleeper(AUDIT_PAUSE_SECONDS)
+    return done

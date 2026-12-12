@@ -103,6 +103,7 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
         return fake_report(55, {"upgradeable_proxy": ["delegatecall"]}, name="WETH9")
 
     monkeypatch.setattr(contract_auditor, "audit_contract", fake_audit)
+    monkeypatch.setattr(actor_main, "ONCHAIN_FN", lambda a, c: {"status": "unknown"})
     with pytest.raises(SystemExit) as exit_info:  # the SDK exits the process after a run
         asyncio.run(actor_main.main())
     assert exit_info.value.code == 0
@@ -243,6 +244,7 @@ def test_empty_input_falls_back_to_default_contract(tmp_path):
         f"spec = importlib.util.spec_from_file_location('m', {str(ROOT / 'src' / 'main.py')!r})\n"
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
         "m.PACING_SECONDS = 0\n"
+        "m.ONCHAIN_FN = lambda a, c: {'status': 'unknown'}\n"
         "try:\n    asyncio.run(m.main())\n"
         "except SystemExit as e:\n    print(json.dumps({'code': e.code, 'seen': seen}))\n")
     env = {**os.environ, "APIFY_LOCAL_STORAGE_DIR": str(storage),
@@ -258,3 +260,25 @@ def test_schema_default_matches_prefill():
     c = schema["properties"]["contracts"]
     assert c["default"] == c["prefill"]
     assert actor_main.DEFAULT_CONTRACTS == c["default"]
+
+
+def test_record_includes_onchain_adjustment():
+    rep = fake_report(70, {"upgradeable_proxy": ["delegatecall"],
+                           "admin_vault_sweep": ["emergencyWithdraw"]})
+    rep.update({"onchain": {"status": "ok", "owner_status": "renounced",
+                            "is_minimal_clone": True, "upgradeable": False},
+                "adjusted_risk_score": 30.0,
+                "adjustment_reasons": ["minimal clone: logic cannot be upgraded"]})
+    rec = actor_main.to_record(rep, "bsc", WETH, include_raw=False)
+    assert rec["riskScore"] == 70 and rec["riskLevel"] == "high"
+    assert rec["adjustedRiskScore"] == 30 and rec["adjustedRiskLevel"] == "medium"
+    assert rec["ownerStatus"] == "renounced" and rec["isMinimalClone"] is True
+    assert rec["onchainUpgradeable"] is False
+    assert "After on-chain checks: 30/100" in rec["summary"]
+
+
+def test_unknown_onchain_keeps_static_score():
+    rec = actor_main.to_record(fake_report(55, {"upgradeable_proxy": ["upgradeTo"]}),
+                               "eth", WETH, include_raw=False)
+    assert rec["adjustedRiskScore"] == 55 and rec["ownerStatus"] == "unknown"
+    assert rec["isMinimalClone"] is None
