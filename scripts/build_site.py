@@ -167,7 +167,7 @@ a{{color:var(--acc)}} .check{{background:var(--card);border:1px solid var(--line
 .check button{{font:inherit;padding:10px;border-radius:8px;border:0;background:var(--acc);color:#fff;cursor:pointer}}
 .cards2{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}} .cards2 img{{width:100%;border-radius:8px;border:1px solid var(--line)}}
 .cta a{{display:inline-block;margin:4px 8px 4px 0;padding:8px 14px;border:1px solid var(--acc);border-radius:8px;text-decoration:none}}
-</style><!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "2a2504ab7c644aeb882e7cca16bbfcc8"}'></script><!-- End Cloudflare Web Analytics --></head><body><main>
+</style><!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{{"token": "2a2504ab7c644aeb882e7cca16bbfcc8"}}'></script><!-- End Cloudflare Web Analytics --></head><body><main>
 <h1>Daily new token risk report</h1>
 <p class=muted>Updated {now:%Y-%m-%d %H:%M} UTC · Ethereum, BNB Chain, Base, Solana · Not investment advice</p>
 <div class=cards>
