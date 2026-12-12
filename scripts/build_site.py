@@ -91,12 +91,56 @@ def pair_rows(rows: list[dict]) -> str:
     return "".join(out)
 
 
-def render(rows: list[dict], track: dict | None, now: datetime) -> str:
+CHECK_BOX = """
+<h2>Check any token</h2>
+<p>Paste a contract address to open it in the scanner. Paste it into the Actor's input (on Apify, Run → Input), with the chain: <code>eth</code>, <code>bsc</code>, <code>base</code> or <code>sol</code>.</p>
+<div class=check>
+<label>Chain <select id=chain><option>bsc</option><option>eth</option><option>base</option><option>sol</option></select></label>
+<label>Address <input id=addr placeholder="0x… or Solana mint" autocomplete=off></label>
+<p id=msg class=muted></p>
+<button type=button id=copy>Copy input for the scanner</button>
+<p class=cta><a href="{auditor}" target=_blank rel=noopener>Open the scanner on Apify</a></p>
+</div>
+<script>
+(function(){{
+  var chain=document.getElementById('chain'), addr=document.getElementById('addr'),
+      msg=document.getElementById('msg'), btn=document.getElementById('copy');
+  function valid(){{
+    var a=addr.value.trim(), c=chain.value;
+    if(c==='sol') return /^[1-9A-HJ-NP-Za-km-z]{{32,44}}$/.test(a);
+    return /^0x[0-9a-fA-F]{{40}}$/.test(a);
+  }}
+  addr.addEventListener('input', function(){{
+    msg.textContent = addr.value.trim() === '' ? '' : (valid() ? 'Looks like a valid address.' : 'That does not look like a valid address for this chain.');
+  }});
+  btn.addEventListener('click', function(){{
+    if(!valid()){{ msg.textContent='Enter a valid address first.'; return; }}
+    var s=JSON.stringify({{contracts:[{{chain:chain.value,address:addr.value.trim()}}]}});
+    if(navigator.clipboard) navigator.clipboard.writeText(s).then(function(){{ msg.textContent='Copied. Paste it into the scanner input.'; }});
+    else msg.textContent=s;
+  }});
+}})();
+</script>
+"""
+
+CARDS_BLOCK = """
+<h2>Share cards</h2>
+<p class=muted>Today's highest-risk tokens as images. Save and share with the link above.</p>
+<div class=cards2>{items}</div>
+"""
+
+
+def render(rows: list[dict], track: dict | None, now: datetime, cards: list[str] | None = None) -> str:
     counts = {l: sum(1 for r in rows if r.get("riskLevel") == l) for l in ("high", "medium", "low")}
     data = json.dumps({"@context": "https://schema.org", "@type": "Dataset",
                        "name": "Daily new token pairs risk report",
                        "description": "New DexScreener token pairs on Ethereum, BNB Chain, Base and Solana with risk scores and tracked outcomes.",
                        "dateModified": now.isoformat(), "url": FEED_URL})
+    cards_html = ""
+    if cards:
+        items = "".join(f"<a href='cards/{c}'><img src='cards/{c}' alt='High-risk token card' loading=lazy></a>" for c in cards)
+        cards_html = CARDS_BLOCK.format(items=items)
+    check_html = CHECK_BOX.format(auditor=AUDITOR_URL)
     return f"""<!doctype html>
 <html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
@@ -118,7 +162,11 @@ h1{{font-size:1.6rem;margin:.2em 0}} h2{{margin-top:2em}}
 th,td{{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}}
 .pill{{display:inline-block;padding:1px 8px;border-radius:99px;font-size:.8rem;font-weight:600;color:#fff}}
 .pill.high{{background:var(--hi)}}.pill.medium{{background:var(--md)}}.pill.low{{background:var(--lo)}}
-a{{color:var(--acc)}} .cta a{{display:inline-block;margin:4px 8px 4px 0;padding:8px 14px;border:1px solid var(--acc);border-radius:8px;text-decoration:none}}
+a{{color:var(--acc)}} .check{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:10px}}
+.check label{{display:grid;gap:4px;font-size:.9rem}} .check input,.check select{{font:inherit;padding:8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}}
+.check button{{font:inherit;padding:10px;border-radius:8px;border:0;background:var(--acc);color:#fff;cursor:pointer}}
+.cards2{{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}} .cards2 img{{width:100%;border-radius:8px;border:1px solid var(--line)}}
+.cta a{{display:inline-block;margin:4px 8px 4px 0;padding:8px 14px;border:1px solid var(--acc);border-radius:8px;text-decoration:none}}
 </style></head><body><main>
 <h1>Daily new token risk report</h1>
 <p class=muted>Updated {now:%Y-%m-%d %H:%M} UTC · Ethereum, BNB Chain, Base, Solana · Not investment advice</p>
@@ -129,11 +177,13 @@ a{{color:var(--acc)}} .cta a{{display:inline-block;margin:4px 8px 4px 0;padding:
 <div class=card><b style="color:var(--lo)">{counts['low']}</b>low risk</div>
 </div>
 <p class=cta><a href="{FEED_URL}">Get this feed as an API</a><a href="{AUDITOR_URL}">Check any token</a></p>
+{cards_html}
 <h2>Track record</h2>
 {track_table(track)}
 <h2>New pairs, last 24 hours</h2>
 <div class=tw><table><thead><tr><th>Risk</th><th>Chain</th><th>Token</th><th>Why</th><th>Liquidity</th><th>Outcome</th></tr></thead>
 <tbody>{pair_rows(rows)}</tbody></table></div>
+{check_html}
 <h2>How it works</h2>
 <p>Each new pair is checked for honeypot behaviour, hidden owners, owners who can change balances, changeable tax, unlocked liquidity and holder concentration that excludes DEX pools, locked and burn addresses. Solana tokens use RugCheck risks plus mint and freeze authority. Tokens are re-checked hourly for 7 days: <i>liquidity removed</i> means LP fell far more than the price explains; <i>price collapse</i> means holders sold.</p>
 <p class=muted>Automated risk triage, not investment advice. A low score means fewer risk signals were found, not that a token is safe.</p>
@@ -145,7 +195,9 @@ def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else "site")
     out.mkdir(parents=True, exist_ok=True)
     rows, track = from_apify() if os.environ.get("APIFY_TOKEN") else live()
-    (out / "index.html").write_text(render(rows, track, datetime.now(timezone.utc)))
+    import share_cards
+    cards = share_cards.build_cards(rows, out / "cards")
+    (out / "index.html").write_text(render(rows, track, datetime.now(timezone.utc), cards))
     (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n")
     (out / "sitemap.xml").write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
