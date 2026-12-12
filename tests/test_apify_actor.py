@@ -222,3 +222,39 @@ def test_output_schema_follows_apify_spec():
     assert output["actorOutputSchemaVersion"] == 1
     assert output["title"]
     assert output["properties"]["results"]["template"] == "{{links.apiDefaultDatasetUrl}}/items"
+
+
+def test_empty_input_falls_back_to_default_contract(tmp_path):
+    # Runs in a separate process: the Apify SDK keeps storage state per process.
+    import os, subprocess, sys
+    storage = tmp_path / "storage"
+    (storage / "key_value_stores" / "default").mkdir(parents=True)
+    (storage / "key_value_stores" / "default" / "INPUT.json").write_text("{}")
+    script = tmp_path / "run_actor.py"
+    script.write_text(
+        "import asyncio, importlib.util, json, sys\n"
+        "from defi_risk import contract_auditor\n"
+        "seen = []\n"
+        "def fake(address, chain, file=None, api_key=None):\n"
+        "    seen.append([chain, address])\n"
+        "    return {'name': 'WETH9', 'is_verified': True, 'risk_score': 0, 'yield_mechanism': 'none_detected',\n"
+        "            'admin_privileges': {}, 'functions': [], 'audited_at': 1}\n"
+        "contract_auditor.audit_contract = fake\n"
+        f"spec = importlib.util.spec_from_file_location('m', {str(ROOT / 'src' / 'main.py')!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "m.PACING_SECONDS = 0\n"
+        "try:\n    asyncio.run(m.main())\n"
+        "except SystemExit as e:\n    print(json.dumps({'code': e.code, 'seen': seen}))\n")
+    env = {**os.environ, "APIFY_LOCAL_STORAGE_DIR": str(storage),
+           "ETHERSCAN_API_KEY": KEY, "PYTHONPATH": str(ROOT)}
+    out = subprocess.run([sys.executable, str(script)], env=env, capture_output=True,
+                         text=True, timeout=120)
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    assert result == {"code": 0, "seen": [["eth", WETH]]}
+
+
+def test_schema_default_matches_prefill():
+    schema = json.loads((ACTOR_DIR / "input_schema.json").read_text())
+    c = schema["properties"]["contracts"]
+    assert c["default"] == c["prefill"]
+    assert actor_main.DEFAULT_CONTRACTS == c["default"]

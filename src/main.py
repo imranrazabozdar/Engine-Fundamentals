@@ -22,6 +22,8 @@ from defi_risk import contract_auditor
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 MAX_CONTRACTS = 25
+# Used when a run starts with no contracts (API, schedule, or Apify's own test run).
+DEFAULT_CONTRACTS = [{"chain": "eth", "address": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"}]
 PACING_SECONDS = 0.25  # stay under the explorer's per-second limit
 HIGH_RISK_ABOVE = 50   # matches the high-risk threshold used in the PDF report
 MEDIUM_RISK_FROM = 15  # matches the benchmark contract threshold
@@ -121,7 +123,7 @@ async def run() -> None:
         return
 
     try:
-        valid, rejected = validate(raw_input.get("contracts"))
+        valid, rejected = validate(raw_input.get("contracts") or DEFAULT_CONTRACTS)
     except ValueError as e:
         await Actor.fail(status_message=str(e))
         return
