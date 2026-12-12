@@ -17,8 +17,13 @@ from pathlib import Path
 
 import requests
 
-API = "https://api.openai.com/v1/chat/completions"
-DEFAULT_MODEL = "gpt-4o-mini"
+OPENAI_API = "https://api.openai.com/v1/chat/completions"
+GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"  # free tier via Google AI Studio
+
+
+def endpoint(model: str) -> str:
+    return GEMINI_API if model.startswith("gemini") else OPENAI_API
 MARKERS = ["defi-contract-risk-auditor", "new-pairs-risk-feed", "Token & Contract Risk Scanner",
            "Token Risk Scanner", "New Pairs Risk Feed", "Engine-Fundamentals", "rocky_skewer"]
 
@@ -43,7 +48,7 @@ PROMPTS = {
 
 
 def ask(prompt: str, model: str, key: str) -> str:
-    r = requests.post(API, headers={"Authorization": f"Bearer {key}"}, timeout=60, json={
+    r = requests.post(endpoint(model), headers={"Authorization": f"Bearer {key}"}, timeout=60, json={
         "model": model, "temperature": 0, "max_tokens": 400,
         "messages": [{"role": "user", "content": prompt}]})
     r.raise_for_status()
