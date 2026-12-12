@@ -197,13 +197,17 @@ def main():
     rows, track = from_apify() if os.environ.get("APIFY_TOKEN") else live()
     import share_cards
     cards = share_cards.build_cards(rows, out / "cards")
-    (out / "index.html").write_text(render(rows, track, datetime.now(timezone.utc), cards))
+    import site_i18n as i18n
+    now = datetime.now(timezone.utc)
+    en_html = render(rows, track, now, cards).replace("<title>", i18n.hreflang_tags("en") + "\n<title>", 1)
+    (out / "index.html").write_text(en_html)
+    for code in i18n.LANGS:
+        (out / code).mkdir(exist_ok=True)
+        (out / code / "index.html").write_text(
+            i18n.localise(en_html, code).replace(i18n.hreflang_tags("en"), i18n.hreflang_tags(code), 1))
+    (out / "rss.xml").write_text(i18n.rss_xml(rows, now))
+    (out / "sitemap.xml").write_text(i18n.sitemap_xml(now))
     (out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}sitemap.xml\n")
-    (out / "sitemap.xml").write_text(
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
-        f'<url><loc>{SITE_URL}</loc><lastmod>{datetime.now(timezone.utc):%Y-%m-%d}</lastmod>'
-        '<changefreq>daily</changefreq></url></urlset>\n')
     print(f"wrote {out / 'index.html'} with {len(rows)} pairs; track record: {bool(track and track['levels'])}")
 
 
