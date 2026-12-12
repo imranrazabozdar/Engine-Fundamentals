@@ -104,6 +104,7 @@ def test_dry_run_end_to_end(tmp_path, monkeypatch):
 
     monkeypatch.setattr(contract_auditor, "audit_contract", fake_audit)
     monkeypatch.setattr(actor_main, "ONCHAIN_FN", lambda a, c: {"status": "unknown"})
+    monkeypatch.setattr(actor_main, "GOPLUS_FN", lambda a, c: None)
     with pytest.raises(SystemExit) as exit_info:  # the SDK exits the process after a run
         asyncio.run(actor_main.main())
     assert exit_info.value.code == 0
@@ -186,7 +187,7 @@ def test_input_schema_follows_apify_spec():
     assert contracts["editor"] == "json"
     assert contracts["minItems"] == 1 and contracts["maxItems"] == 25
     chains = set(contracts["items"]["properties"]["chain"]["enum"])
-    assert chains == set(contract_auditor.CHAINS)
+    assert chains == set(contract_auditor.CHAINS) | {"sol"}
     for item in contracts["prefill"]:
         assert item["chain"] in chains
         assert ADDRESS_RE_TEST.match(item["address"])
@@ -245,6 +246,7 @@ def test_empty_input_falls_back_to_default_contract(tmp_path):
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
         "m.PACING_SECONDS = 0\n"
         "m.ONCHAIN_FN = lambda a, c: {'status': 'unknown'}\n"
+        "m.GOPLUS_FN = lambda a, c: None\n"
         "try:\n    asyncio.run(m.main())\n"
         "except SystemExit as e:\n    print(json.dumps({'code': e.code, 'seen': seen}))\n")
     env = {**os.environ, "APIFY_LOCAL_STORAGE_DIR": str(storage),
@@ -282,3 +284,48 @@ def test_unknown_onchain_keeps_static_score():
                                "eth", WETH, include_raw=False)
     assert rec["adjustedRiskScore"] == 55 and rec["ownerStatus"] == "unknown"
     assert rec["isMinimalClone"] is None
+
+
+def test_market_signals_raise_overall_score():
+    from defi_risk import market_signals as ms
+    record = {"adjustedRiskScore": 30.0}
+    entry = {"hidden_owner": "1", "owner_change_balance": "1", "buy_tax": "0", "sell_tax": "0",
+             "dex": [{"pair": "0xPool"}],
+             "holders": [{"address": "0xpool", "percent": "0.97", "is_locked": 0},
+                         {"address": "0xa", "percent": "0.02", "is_locked": 0}]}
+    market = ms.evm_signals(entry)
+    assert market["holderConcentrationPct"] == 2.0  # pool excluded
+    assert "hidden_owner" in market["flags"] and "owner_can_change_balance" in market["flags"]
+    out = actor_main.add_market(record, market)
+    assert out["overallRiskScore"] == 85.0 and out["overallRiskLevel"] == "high"
+
+
+def test_unknown_market_keeps_adjusted_score():
+    from defi_risk import market_signals as ms
+    out = actor_main.add_market({"adjustedRiskScore": 0.0}, ms.evm_signals(None))
+    assert out["overallRiskScore"] == 0.0 and out["marketSignalsStatus"] == "unknown"
+
+
+def test_solana_issuer_controls_are_context_not_score(monkeypatch):
+    monkeypatch.setattr(actor_main, "RUGCHECK_FN", lambda m: {"risks": [], "score_normalised": 1})
+    monkeypatch.setattr(actor_main, "SOL_MINT_FN",
+                        lambda m: {"mint_authority": "X", "freeze_authority": "Y"})
+    rec = actor_main.solana_record("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")
+    assert rec["overallRiskScore"] == 0 and rec["overallRiskLevel"] == "low"
+    assert rec["issuerControls"] == ["mint_authority", "freeze_authority"]
+    assert rec["error"] is None
+
+
+def test_solana_rugcheck_danger_scores(monkeypatch):
+    monkeypatch.setattr(actor_main, "RUGCHECK_FN", lambda m: {"risks": [
+        {"name": "Low Liquidity", "level": "danger", "value": "$165"},
+        {"name": "Top 10 holders high ownership", "level": "danger"}], "lpLockedPct": 99.75})
+    monkeypatch.setattr(actor_main, "SOL_MINT_FN", lambda m: None)
+    rec = actor_main.solana_record("PwHLtU1111111111111111111111111111111111111")
+    assert rec["overallRiskScore"] == 40 and rec["lpLockedPct"] == 99.75
+
+
+def test_validate_accepts_solana_mint():
+    valid, rejected = actor_main.validate([{"chain": "sol", "address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+                                           {"chain": "sol", "address": "0xbad"}])
+    assert len(valid) == 1 and len(rejected) == 1

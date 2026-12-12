@@ -30,8 +30,12 @@ def expected_lp_pct(price_change_pct: float | None) -> float | None:
     return 100.0 * max(0.0, 1.0 + price_change_pct / 100.0) ** 0.5
 
 
+LOCKED_LP_PCT = 95.0
+
+
 def outcome_label(price_change_pct: float | None, lp_retention_pct: float | None,
-                  honeypot_changed: int | None = None) -> str | None:
+                  honeypot_changed: int | None = None,
+                  lp_locked_pct: float | None = None) -> str | None:
     """Classify a tracked pool's latest state.
 
     honeypot            a honeypot flip was recorded
@@ -40,6 +44,9 @@ def outcome_label(price_change_pct: float | None, lp_retention_pct: float | None
     severe_drop         LP fell below LOW_LP_PCT but the price change is unknown
     ok                  LP at or above LOW_LP_PCT
     None                no followup yet
+
+    When at least LOCKED_LP_PCT of the LP is locked or burned, the deployer cannot
+    pull it, so a low retention is labelled price_collapse.
     """
     if honeypot_changed == 1:
         return "honeypot"
@@ -47,6 +54,8 @@ def outcome_label(price_change_pct: float | None, lp_retention_pct: float | None
         return None
     if lp_retention_pct >= LOW_LP_PCT:
         return "ok"
+    if lp_locked_pct is not None and lp_locked_pct >= LOCKED_LP_PCT:
+        return "price_collapse"
     expected = expected_lp_pct(price_change_pct)
     if expected is None:
         return "severe_drop"
@@ -158,6 +167,18 @@ def followup(conn, market=default_market, security=default_security, now: int | 
     return out
 
 
+def lp_locked(conn, token: str, chain: str) -> float | None:
+    """Latest recorded LP-locked share for a token, if any."""
+    try:
+        row = conn.execute(
+            "SELECT lp_locked_pct FROM pool_metrics WHERE token_address=? AND chain=? "
+            "AND lp_locked_pct IS NOT NULL ORDER BY checked_at DESC LIMIT 1",
+            (token, chain)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return None if row is None else row[0]
+
+
 def summary(conn) -> list[dict]:
     """Latest followup per tracked token (or the entry itself if none yet)."""
     out = []
@@ -175,7 +196,8 @@ def summary(conn) -> list[dict]:
                     "honeypot_changed": None if last is None else last["honeypot_changed"],
                     "outcome": None if last is None else outcome_label(
                         last["price_change_pct"], last["lp_retention_pct"],
-                        last["honeypot_changed"]),
+                        last["honeypot_changed"],
+                        lp_locked(conn, e["token_address"], e["chain"])),
                     "followups": conn.execute(
                         "SELECT COUNT(*) FROM shadow_observations WHERE kind='followup' AND ref_id=?",
                         (e["id"],)).fetchone()[0]})
@@ -205,7 +227,7 @@ def summary_metrics(conn: sqlite3.Connection, active_lp_pct: float = 50.0,
             " AND (honeypot_changed=1 OR tax_changed=1)", (e["id"],)).fetchone()[0]
         flip_pools += 1 if any_flip else 0
         if last is not None:
-            latest.append(dict(last))
+            latest.append({**dict(last), "lp_locked": lp_locked(conn, e["token_address"], e["chain"])})
     followed = len(latest)
     rets = [r["price_change_pct"] for r in latest if r["price_change_pct"] is not None]
     active = [r for r in latest if r["lp_retention_pct"] is not None
@@ -224,11 +246,11 @@ def summary_metrics(conn: sqlite3.Connection, active_lp_pct: float = 50.0,
         "active_pct": pct(len(active)),
         "rugged_pct": pct(len(rugged)),
         "liquidity_removed_pct": pct(sum(1 for r in latest if outcome_label(
-            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"])
-            in ("liquidity_removed", "honeypot", "severe_drop"))),
+            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"],
+            r["lp_locked"]) in ("liquidity_removed", "honeypot", "severe_drop"))),
         "price_collapse_pct": pct(sum(1 for r in latest if outcome_label(
-            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"])
-            == "price_collapse")),
+            r["price_change_pct"], r["lp_retention_pct"], r["honeypot_changed"],
+            r["lp_locked"]) == "price_collapse")),
         "median_return_pct": _median(rets),
         "mean_return_pct": (sum(rets) / len(rets)) if rets else None,
         "return_samples": len(rets),

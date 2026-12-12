@@ -120,6 +120,76 @@
           "null"
         ],
         "description": "True for a standard EIP-1967 proxy, false for a clone, null when not determinable"
+      },
+      "overallRiskScore": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Overall risk 0-100: on-chain adjusted static score plus market signals"
+      },
+      "overallRiskLevel": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "low, medium or high for the overall score"
+      },
+      "marketSignalsStatus": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "description": "ok or unknown (market data unavailable)"
+      },
+      "marketFlags": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "description": "Market/behaviour flags: honeypot, hidden_owner, owner_can_change_balance, holder_concentration, lp_unlocked, high_tax, RugCheck risks"
+      },
+      "marketReasons": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "description": "Human-readable reasons for market flags"
+      },
+      "holderConcentrationPct": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Top-10 holder share excluding DEX pools, locked and burn addresses"
+      },
+      "lpLockedPct": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Share of LP locked or burned"
+      },
+      "buyTaxPct": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Buy tax percent"
+      },
+      "sellTaxPct": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "description": "Sell tax percent"
+      },
+      "issuerControls": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "description": "Solana issuer controls still active (mint_authority, freeze_authority); context, not scored alone"
       }
     },
     "required": [
@@ -138,9 +208,14 @@
           "chain",
           "address",
           "riskScore",
+          "lpLockedPct",
+          "holderConcentrationPct",
+          "overallRiskLevel",
+          "overallRiskScore",
           "adjustedRiskScore",
           "adjustedRiskLevel",
           "flags",
+          "marketFlags",
           "ownerStatus",
           "onchainUpgradeable",
           "hasAdminVaultSweep",
@@ -179,6 +254,26 @@
           },
           "error": {
             "format": "text"
+          },
+          "overallRiskScore": {
+            "label": "overallRiskScore",
+            "format": "number"
+          },
+          "overallRiskLevel": {
+            "label": "overallRiskLevel",
+            "format": "text"
+          },
+          "marketFlags": {
+            "label": "marketFlags",
+            "format": "array"
+          },
+          "holderConcentrationPct": {
+            "label": "holderConcentrationPct",
+            "format": "number"
+          },
+          "lpLockedPct": {
+            "label": "lpLockedPct",
+            "format": "number"
           }
         }
       }

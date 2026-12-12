@@ -2224,3 +2224,11 @@ def test_radar_hides_protocols_without_a_real_listing_date(tmp_path):
     titles = [i["title"] for i in rp.radar_items(path, NOW)]
     assert "New protocol listed: Fresh" in titles
     assert "New protocol listed: Augur" not in titles
+
+
+def test_outcome_label_locked_lp_is_price_collapse():
+    from defi_risk import shadow
+    assert shadow.outcome_label(-10.0, 5.0, 0) == "liquidity_removed"
+    assert shadow.outcome_label(-10.0, 5.0, 0, lp_locked_pct=99.75) == "price_collapse"
+    assert shadow.outcome_label(None, 5.0, 0, lp_locked_pct=99.75) == "price_collapse"
+    assert shadow.outcome_label(None, 5.0, 1, lp_locked_pct=99.75) == "honeypot"

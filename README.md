@@ -26,6 +26,7 @@ The result is a second score, `adjustedRiskScore`, which discounts only controls
 | `eth` | Ethereum |
 | `base` | Base |
 | `bsc` | BNB Smart Chain |
+| `sol` | Solana (SPL mints: market signals only) |
 
 Contracts must be verified on the chain's explorer. Unverified contracts are still scored, with an `unverified_source` flag added.
 
@@ -114,6 +115,14 @@ Example from a live run on WETH9 (Ethereum), with `includeRawFindings: true`. Th
 | `error` | Set when a contract could not be audited or the input was invalid. Other fields are `null`. |
 
 Errors are returned as records rather than failing the whole run, so one bad address does not block the others.
+
+## Market signals and overall score
+
+Each EVM result also carries live market signals (GoPlus): honeypot, hidden owner, owner can change balances, reclaimable ownership, self-destruct, blacklist, pausable transfers, modifiable tax, high tax, unlocked LP, and top-10 holder concentration **excluding DEX pools, locked holders and burn addresses** (raw top-10 figures count the LP pair itself and make every thin pool look 98% concentrated).
+
+`overallRiskScore` = on-chain adjusted static score + market score (capped at 100), with `overallRiskLevel`. The verdict is never "low" while a heavy flag such as a hidden owner is raised.
+
+Solana mints are scored from RugCheck risks. Mint and freeze authority are reported in `issuerControls` as context and are not scored on their own, so regulated stablecoins such as USDC are not flagged as critical.
 
 ## Running it
 

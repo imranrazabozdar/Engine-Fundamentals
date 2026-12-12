@@ -484,6 +484,14 @@ def parse_goplus_solana(entry: dict) -> dict:
 
 def goplus_security(token: str, chain: str, timeout: int = TIMEOUT) -> dict | None:
     """Parsed GoPlus record for the token, or None if GoPlus has no entry for it."""
+    entry = goplus_entry(token, chain, timeout)
+    if not entry:
+        return None
+    return parse_goplus_solana(entry) if chain == "sol" else parse_goplus_evm(entry)
+
+
+def goplus_entry(token: str, chain: str, timeout: int = TIMEOUT) -> dict | None:
+    """The raw GoPlus record for the token, or None if GoPlus has no entry for it."""
     headers = _goplus_auth_header()
     if chain == "sol":
         url = GOPLUS_SOL.format(token=token)
@@ -499,10 +507,7 @@ def goplus_security(token: str, chain: str, timeout: int = TIMEOUT) -> dict | No
     if str(body.get("code")) != "1":
         raise RuntimeError(f"goplus error {body.get('code')}: {body.get('message')}")
     result = body.get("result") or {}
-    entry = next(iter(result.values()), None) if result else None
-    if not entry:
-        return None
-    return parse_goplus_solana(entry) if chain == "sol" else parse_goplus_evm(entry)
+    return next(iter(result.values()), None) if result else None
 
 
 def passes_safe(rec: dict, max_sell_tax: float = SAFE_MAX_SELL_TAX) -> tuple[bool, str]:

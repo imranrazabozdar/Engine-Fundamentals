@@ -18,7 +18,7 @@ import time
 
 from apify import Actor
 
-from defi_risk import contract_auditor, onchain
+from defi_risk import contract_auditor, launch_scanner, market_signals, onchain
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 MAX_CONTRACTS = 25
@@ -28,6 +28,10 @@ PACING_SECONDS = 0.25  # stay under the explorer's per-second limit
 HIGH_RISK_ABOVE = 50   # matches the high-risk threshold used in the PDF report
 MEDIUM_RISK_FROM = 15  # matches the benchmark contract threshold
 ONCHAIN_FN = onchain.onchain_context  # replaced in tests so they make no network calls
+GOPLUS_FN = launch_scanner.goplus_entry  # (address, chain) -> raw GoPlus record or None
+RUGCHECK_FN = market_signals.rugcheck_summary  # (mint) -> RugCheck summary or None
+SOL_MINT_FN = launch_scanner.solana_mint_status  # (mint) -> authorities
+SOLANA_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 
 def risk_level(score: float) -> str:
@@ -96,6 +100,47 @@ def to_record(report: dict, chain: str, address: str, include_raw: bool) -> dict
     return record
 
 
+def add_market(record: dict, market: dict) -> dict:
+    """Merge market signals; overall score = on-chain adjusted static score + market score."""
+    base = record.get("adjustedRiskScore") or 0.0
+    overall = min(100.0, base + market.get("score", 0))
+    record.update({
+        "marketSignalsStatus": market.get("status"),
+        "marketFlags": market.get("flags", []),
+        "marketReasons": market.get("reasons", []),
+        "holderConcentrationPct": market.get("holderConcentrationPct"),
+        "lpLockedPct": market.get("lpLockedPct"),
+        "buyTaxPct": market.get("buyTaxPct"),
+        "sellTaxPct": market.get("sellTaxPct"),
+        "issuerControls": market.get("issuerControls"),
+        "overallRiskScore": overall,
+        "overallRiskLevel": market_signals.verdict(overall),
+    })
+    return record
+
+
+def solana_record(mint: str) -> dict:
+    market = market_signals.solana_signals(RUGCHECK_FN(mint), _safe(SOL_MINT_FN, mint))
+    record = error_record("sol", mint, None)
+    record.update({"adjustedRiskScore": 0.0, "summary": None})
+    add_market(record, market)
+    record["adjustedRiskScore"] = None
+    record["summary"] = (f"Market risk {record['overallRiskScore']:.0f}/100 "
+                         f"({record['overallRiskLevel']}); "
+                         + ("; ".join(market["reasons"]) or "no RugCheck risks")
+                         + (f"; issuer controls: {', '.join(market['issuerControls'])}"
+                            if market.get("issuerControls") else "")
+                         + ". Not investment advice.")
+    return record
+
+
+def _safe(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:  # market data is best-effort
+        return None
+
+
 def error_record(chain: str, address: str, message: str) -> dict:
     return {
         "chain": chain, "address": address, "riskScore": None, "riskLevel": None,
@@ -116,7 +161,12 @@ def validate(contracts) -> tuple[list[tuple[str, str]], list[dict]]:
     for item in contracts:
         chain = str((item or {}).get("chain", "")).lower()
         address = str((item or {}).get("address", "")).strip()
-        if chain not in contract_auditor.CHAINS:
+        if chain == "sol":
+            if SOLANA_RE.match(address):
+                valid.append((chain, address))
+            else:
+                rejected.append(error_record(chain, address, "Solana mint must be a base58 address"))
+        elif chain not in contract_auditor.CHAINS:
             rejected.append(error_record(chain, address, f"unsupported chain '{chain}'"))
         elif not ADDRESS_RE.match(address):
             rejected.append(error_record(chain, address, "address must be 0x followed by 40 hex characters"))
@@ -148,11 +198,17 @@ async def run() -> None:
 
     records = list(rejected)
     for chain, address in valid:
+        if chain == "sol":
+            records.append(solana_record(address))
+            await asyncio.sleep(PACING_SECONDS)
+            continue
         try:
             report = contract_auditor.audit_contract(address, chain, None, api_key)
             report = onchain.with_onchain({**report, "address": address, "chain": chain},
                                           ctx_fn=ONCHAIN_FN)
-            records.append(to_record(report, chain, address, include_raw))
+            record = to_record(report, chain, address, include_raw)
+            market = market_signals.evm_signals(_safe(GOPLUS_FN, address, chain))
+            records.append(add_market(record, market))
         except (RuntimeError, ValueError, OSError) as e:
             Actor.log.warning("audit failed for %s on %s", address, chain)
             records.append(error_record(chain, address, redact(str(e), api_key)))
