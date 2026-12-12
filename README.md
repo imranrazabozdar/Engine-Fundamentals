@@ -3,10 +3,11 @@
 **Check a token before you touch it.** Paste up to 25 token or contract addresses on Ethereum, BNB Chain, Base or Solana and get back a clear verdict (low, medium or high), a 0–100 risk score and plain-English reasons, as structured JSON for people, bots and AI agents.
 
 ```text
-HIGH 85/100  bsc 0xc85f…7777
+HIGH 55/100  bsc 0xc85f…7777
   • hidden owner
   • owner can change holder balances
-  • source code: upgradeable proxy pattern
+LOW 0/100    sol USDC
+  • issuer controls (mint, freeze) listed as context, not scored
 ```
 
 ## Why this scanner
