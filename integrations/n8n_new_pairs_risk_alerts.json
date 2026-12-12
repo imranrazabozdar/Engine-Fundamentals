@@ -1,0 +1,62 @@
+{
+  "name": "New token pairs risk alerts to Telegram (Apify)",
+  "nodes": [
+    {
+      "parameters": {"rule": {"interval": [{"field": "hours", "hoursInterval": 1}]}},
+      "name": "Every hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.apify.com/v2/acts/rocky_skewer~new-pairs-risk-feed/run-sync-get-dataset-items",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\"chains\": [\"eth\", \"bsc\", \"base\", \"sol\"], \"maxTokens\": 10, \"maxTrackedTokens\": 10}",
+        "options": {"timeout": 300000}
+      },
+      "name": "Run New Pairs Risk Feed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "notes": "Credential: Header Auth, name 'Authorization', value 'Bearer YOUR_APIFY_TOKEN'"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "or",
+          "conditions": [
+            {"leftValue": "={{ $json.riskLevel }}", "rightValue": "high", "operator": {"type": "string", "operation": "equals"}},
+            {"leftValue": "={{ $json.outcome }}", "rightValue": "liquidity_removed", "operator": {"type": "string", "operation": "equals"}},
+            {"leftValue": "={{ $json.outcome }}", "rightValue": "honeypot", "operator": {"type": "string", "operation": "equals"}}
+          ]
+        }
+      },
+      "name": "High risk or rugged?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.riskLevel.toUpperCase() }} {{ $json.riskScore }}/100 · {{ $json.chain }}\n{{ $json.summary }}\nLiquidity: ${{ Math.round($json.liquidityUsd || 0) }} · Outcome: {{ $json.outcome || 'new' }}\n{{ $json.dexscreenerUrl }}",
+        "additionalFields": {"disable_web_page_preview": true}
+      },
+      "name": "Telegram alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [660, -100]
+    }
+  ],
+  "connections": {
+    "Every hour": {"main": [[{"node": "Run New Pairs Risk Feed", "type": "main", "index": 0}]]},
+    "Run New Pairs Risk Feed": {"main": [[{"node": "High risk or rugged?", "type": "main", "index": 0}]]},
+    "High risk or rugged?": {"main": [[{"node": "Telegram alert", "type": "main", "index": 0}], []]}
+  },
+  "settings": {"executionOrder": "v1"}
+}
