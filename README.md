@@ -166,6 +166,21 @@ Each EVM result also carries live market signals (GoPlus): honeypot, hidden owne
 
 Solana mints are scored from RugCheck risks. Mint and freeze authority are reported in `issuerControls` as context and are not scored on their own, so regulated stablecoins such as USDC are not flagged as critical.
 
+## Measured track record
+
+Measured on the feed's own history, as of 13 Dec 2026 (last 12 days):
+
+| First risk level | Tokens tracked 12h+ | Bad outcome | Bad rate |
+|---|---|---|---|
+| low | 65 | 1 | 1.5% |
+| medium | 7 | 2 | 28.6% |
+| high | 2 | 0 | 0% |
+
+- **Sample:** 37 hourly runs, 145 tokens scored, 74 with an outcome tracked for at least 12 hours.
+- **"Bad outcome"** means liquidity was removed or a honeypot was detected after the first scan.
+- **Price collapse** is counted separately (12 low-risk tokens). A locked LP at 95% or more is treated as a price collapse, not a rug.
+- **Caveats:** the high-risk and medium-risk samples are too small to read as a rate. Results are from a short window and will change as more data comes in. Tokens are followed for 7 days after the scan.
+
 ## Running it
 
 The hosted Store Actor already includes a pre-configured Etherscan API key set by the publisher, so Store users do not need to supply their own. Runs made through the Store use that shared key, so heavy use may hit its rate limits.
