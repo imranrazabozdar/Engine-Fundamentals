@@ -52,17 +52,17 @@ DexScreener public API (new listings, pair data), GoPlus token security (EVM), R
 
 ## Measured track record
 
-Measured on the feed's own history, as of 13 Dec 2026 (last 12 days):
+Measured on the feed's own history, as of 16 Dec 2026 (last 12 days):
 
 | First risk level | Tokens tracked 12h+ | Bad outcome | Bad rate |
 |---|---|---|---|
-| low | 65 | 1 | 1.5% |
-| medium | 7 | 2 | 28.6% |
-| high | 2 | 0 | 0% |
+| low | 223 | 4 | 1.8% |
+| medium | 31 | 2 | 6.5% |
+| high | 5 | 2 | 40% |
 
-- **Sample:** 37 hourly runs, 145 tokens scored, 74 with an outcome tracked for at least 12 hours.
+- **Sample:** 108 hourly runs, 470 tokens scored, 262 with an outcome tracked for at least 12 hours.
 - **"Bad outcome"** means liquidity was removed or a honeypot was detected after the first scan.
-- **Price collapse** is counted separately (12 low-risk tokens). A locked LP at 95% or more is treated as a price collapse, not a rug.
+- **Price collapse** is counted separately (83 low-risk tokens). A locked LP at 95% or more is treated as a price collapse, not a rug.
 - **Caveats:** the high-risk and medium-risk samples are too small to read as a rate. Results are from a short window and will change as more data comes in. Tokens are followed for 7 days after the scan.
 
 ## Not investment advice
