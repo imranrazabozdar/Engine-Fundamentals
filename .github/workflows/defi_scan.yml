@@ -2,7 +2,7 @@ name: defi-scan
 
 on:
   schedule:
-    - cron: "0 */4 * * *"          # every 4 hours (UTC)
+    - cron: "17 6 * * *"           # once a day at 06:17 UTC
   workflow_dispatch:                # manual runs, including from GitHub Mobile
 
 permissions:
